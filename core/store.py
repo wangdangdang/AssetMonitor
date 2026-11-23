@@ -1,0 +1,956 @@
+# -*- coding: utf-8 -*-
+"""SQLite 存储层: 项目 / 扫描任务 / 资产快照 / 全局设置
+
+- projects: 监控项目(一个公司/目标一个项目), 存扫描参数和通知配置
+- scan_runs: 每次扫描任务一条记录(状态/起止时间/资产数/diff报告)
+- results:   资产快照, 按 project_id + run_id 归组
+- settings:  全局设置(FOFA 账号等账号级凭据)
+"""
+from __future__ import annotations
+import logging
+import os
+import sqlite3
+import time
+
+log = logging.getLogger("asset_monitor")
+
+# 数据库路径: 默认在项目目录下, 可用环境变量 AM_DB 覆盖(测试/多实例部署用)
+DB_PATH = os.environ.get("AM_DB") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets.db")
+
+# ---- 台账分类口径 ----
+# 服务分类沿用 servicecat.CATS 作为单一数据源, 避免两处硬编码不一致
+from .servicecat import CATS as SERVICE_LABELS
+SERVICES = tuple(SERVICE_LABELS.keys())
+# 资产分类(atype): 域名 / 端口 / C段
+ATYPES = ("域名", "端口", "C段")
+# 状态(status): alive 存活 / unverified 待验证 / offline 下线
+# 注: 'new 新上线' 是按 first_seen 计算的时间维度, 可与上述状态交叉筛选, 不是独立状态值
+STATUSES = ("alive", "unverified", "offline")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    pw_hash TEXT NOT NULL,
+    is_admin INTEGER DEFAULT 0,
+    disabled INTEGER DEFAULT 0,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner TEXT DEFAULT '',              -- 所属用户(项目隔离)
+    name TEXT NOT NULL,                 -- 项目名称
+    company TEXT DEFAULT '',            -- 公司名(ICP反查用)
+    icp_number TEXT DEFAULT '',         -- 备案号(可空, 空则自动反查)
+    cert_org TEXT DEFAULT '',           -- SSL 证书 subject 组织名(cert.subject.org= 精确查询)
+    domains TEXT DEFAULT '',            -- 主域名, 逗号分隔
+    targets TEXT DEFAULT '',            -- 混合目标清单(IP/域名/公司名/C段, 换行或逗号分隔)
+    cidrs TEXT DEFAULT '',              -- C段, 逗号分隔
+    ports TEXT DEFAULT 'top1000',       -- 端口范围: top1000 / 1-65535 / 80,443
+    concurrency INTEGER DEFAULT 1000,
+    timeout INTEGER DEFAULT 2,
+    sub_wordlist TEXT DEFAULT '',       -- 子域名字典路径(可空)
+    sub_level TEXT DEFAULT 'standard',  -- 子域爆破等级: fast/standard/deep
+    stages TEXT DEFAULT '',             -- 收集阶段开关, 逗号分隔; 空=全部默认开启
+    dingtalk_webhook TEXT DEFAULT '',
+    wecom_webhook TEXT DEFAULT '',
+    interval_hours INTEGER DEFAULT 0,   -- 自动监测间隔(小时), 0=仅手动
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS scan_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    run_id TEXT NOT NULL,
+    status TEXT DEFAULT 'running',      -- running / done / error
+    started_at TEXT,
+    finished_at TEXT,
+    total_assets INTEGER DEFAULT 0,
+    summary TEXT DEFAULT '',            -- 一句话结果
+    report TEXT DEFAULT ''              -- diff 报告全文
+);
+CREATE INDEX IF NOT EXISTS idx_runs_proj ON scan_runs(project_id);
+
+CREATE TABLE IF NOT EXISTS results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    run_id TEXT NOT NULL,
+    ts DATETIME DEFAULT CURRENT_TIMESTAMP,
+    source TEXT NOT NULL,               -- beian_fofa / fofa_domain / fofa_cidr / shodan / portscan / subdomain
+    ip TEXT DEFAULT '',
+    port INTEGER DEFAULT 0,             -- 0 = 只有域名没有端口信息
+    service TEXT DEFAULT '',
+    banner TEXT DEFAULT '',
+    domain TEXT DEFAULT '',
+    title TEXT DEFAULT '',
+    server TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_res_proj_run ON results(project_id, run_id);
+
+CREATE TABLE IF NOT EXISTS ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    atype TEXT DEFAULT '域名',        -- 域名 / 端口 / 其他
+    asset TEXT NOT NULL,              -- 域名 或 ip:port (唯一键)
+    domain TEXT DEFAULT '',           -- 归属主域名
+    source TEXT DEFAULT '',           -- 最近一次来源
+    title TEXT DEFAULT '',            -- 标题 / 备注
+    ip TEXT DEFAULT '',
+    port INTEGER DEFAULT 0,
+    service TEXT DEFAULT '',
+    banner TEXT DEFAULT '',
+    category TEXT DEFAULT '',           -- 服务类别: web/database/storage/remote/middleware/mail/file/other
+    url TEXT DEFAULT '',                -- Web 服务的访问地址
+    tech TEXT DEFAULT '',               -- 指纹标签, 逗号分隔
+    favicon TEXT DEFAULT '',            -- favicon mmh3 hash(可拿去 FOFA icon_hash 反查)
+    origin TEXT DEFAULT '',             -- 来源分组: c_segment(C段捞的) / ''(常规)
+    ownership TEXT DEFAULT '',          -- 归属: ''未涉及 / confirmed已确认 / pending待确认 / excluded已排除
+    verified INTEGER DEFAULT 0,         -- 证据强度: 1=本地验证过(探活/Web/DNS) 0=仅第三方(FOFA/备案)未验证
+    status TEXT DEFAULT 'alive',        -- alive 存活 / unverified 待验证 / offline 下线
+    first_seen TEXT,                    -- 首次发现时间(新上线可据此识别)
+    last_seen TEXT,                     -- 最近一次扫描到的时间
+    offline_at TEXT DEFAULT '',         -- 下线时间(本轮没出现时记录)
+    manual INTEGER DEFAULT 0,           -- 1=手工添加/编辑, 扫描时保留人工设定的分类与状态
+    UNIQUE(project_id, asset)
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_proj ON ledger(project_id);
+
+-- 基础资产种子池: 备案/FOFA/手工导入捞到的域名和 IP, 是后续所有分析的起点.
+-- 与 ledger(分析结果)分开存, 避免"结果被当成起点反复扫".
+CREATE TABLE IF NOT EXISTS seeds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    asset TEXT NOT NULL,              -- 域名 或 裸 IP
+    atype TEXT DEFAULT '域名',        -- 域名 / ip
+    source TEXT DEFAULT '',           -- 工信部备案 / 导入 / fofa_domain / beian_fofa ...
+    title TEXT DEFAULT '',
+    first_seen TEXT,
+    UNIQUE(project_id, asset)
+);
+CREATE INDEX IF NOT EXISTS idx_seeds_proj ON seeds(project_id);
+"""
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with get_conn() as conn:
+        conn.executescript(SCHEMA)
+        _migrate(conn)
+    log.info("数据库初始化完成: %s", DB_PATH)
+
+
+def _migrate(conn):
+    """给老库补新字段(CREATE TABLE IF NOT EXISTS 不会改已有表结构)."""
+    migrations = [
+        ("projects", "owner", "TEXT DEFAULT ''"),
+        ("projects", "stages", "TEXT DEFAULT ''"),
+        ("projects", "targets", "TEXT DEFAULT ''"),
+        ("projects", "sub_level", "TEXT DEFAULT 'standard'"),
+        ("projects", "cert_org", "TEXT DEFAULT ''"),
+        ("ledger", "category", "TEXT DEFAULT ''"),
+        ("ledger", "url", "TEXT DEFAULT ''"),
+        ("ledger", "tech", "TEXT DEFAULT ''"),
+        ("ledger", "favicon", "TEXT DEFAULT ''"),
+        ("ledger", "origin", "TEXT DEFAULT ''"),
+        ("ledger", "ownership", "TEXT DEFAULT ''"),
+        ("ledger", "verified", "INTEGER DEFAULT 0"),
+        ("ledger", "offline_at", "TEXT DEFAULT ''"),
+        ("ledger", "manual", "INTEGER DEFAULT 0"),
+    ]
+    for table, col, ddl in migrations:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(%s)" % table)}
+        if not cols:
+            continue  # 表还不存在, 建表时已含该字段
+        if col not in cols:
+            conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, col, ddl))
+            log.info("迁移: %s 表新增字段 %s", table, col)
+
+    # verified 列刚加时, 按来源回填老数据的验证状态:
+    #   本地验证过(portscan/webprobe/bucket/shodan/subdomain) -> verified=1, alive
+    #   纯第三方(FOFA/备案)                                  -> verified=0, unverified
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(ledger)")}
+    if cols and "verified" in cols:
+        flag = conn.execute(
+            "SELECT value FROM settings WHERE key='verified_backfill'").fetchone()
+        if not flag:
+            verified_src = ("portscan", "webprobe", "bucket", "shodan", "subdomain")
+            ph = ",".join("?" * len(verified_src))
+            n1 = conn.execute(
+                "UPDATE ledger SET verified=1, status='alive' "
+                "WHERE source IN (%s)" % ph, verified_src).rowcount
+            n2 = conn.execute(
+                "UPDATE ledger SET verified=0, status='unverified' "
+                "WHERE status='alive' AND source NOT IN (%s)" % ph,
+                verified_src).rowcount
+            conn.execute(
+                "INSERT INTO settings(key,value) VALUES('verified_backfill','1')")
+            log.info("迁移: 台账验证状态回填 %d 条已验证 / %d 条未验证", n1, n2)
+
+    # 存量项目里旧的默认全端口降到 top1000 —— 只动这个精确值,
+    # 用户显式填的自定义端口(80,443 / 1-1000 等)一律不碰
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)")}
+    if cols and "ports" in cols:
+        n = conn.execute("SELECT COUNT(*) c FROM projects WHERE ports='1-65535'").fetchone()["c"]
+        if n:
+            conn.execute("UPDATE projects SET ports='top1000' WHERE ports='1-65535'")
+            log.info("迁移: %d 个存量项目的端口 1-65535 -> top1000", n)
+
+
+# ============ 全局设置 ============
+def get_setting(key: str, default: str = "") -> str:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key=?",
+                           (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key: str, value: str):
+    with get_conn() as conn:
+        conn.execute("""INSERT INTO settings(key, value) VALUES(?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                     (key, value))
+
+
+def all_settings() -> dict:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT key, value FROM settings").fetchall()
+    return {r["key"]: r["value"] for r in rows}
+
+
+# ============ 用户 ============
+def add_user(username: str, pw_hash: str, is_admin: bool = False) -> int:
+    with get_conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO users(username, pw_hash, is_admin, created_at)
+               VALUES(?, ?, ?, ?)""",
+            (username, pw_hash, 1 if is_admin else 0,
+             time.strftime("%Y-%m-%d %H:%M:%S")))
+    return cur.lastrowid
+
+
+def get_user(username: str) -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM users WHERE username=?",
+                           (username,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_users() -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id,username,is_admin,disabled,created_at FROM users ORDER BY id"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def update_user_password(username: str, pw_hash: str):
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET pw_hash=? WHERE username=?",
+                     (pw_hash, username))
+
+
+def set_user_status(username: str, disabled: bool):
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET disabled=? WHERE username=?",
+                     (1 if disabled else 0, username))
+
+
+def set_user_admin(username: str, is_admin: bool):
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET is_admin=? WHERE username=?",
+                     (1 if is_admin else 0, username))
+
+
+def delete_user(username: str):
+    with get_conn() as conn:
+        conn.execute("DELETE FROM users WHERE username=?", (username,))
+
+
+def reassign_projects(from_user: str, to_user: str):
+    with get_conn() as conn:
+        conn.execute("UPDATE projects SET owner=? WHERE owner=?",
+                     (to_user, from_user))
+
+
+# ============ 项目 CRUD ============
+def add_project(data: dict) -> int:
+    data = {**data, "created_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    cols = ",".join(data.keys())
+    marks = ",".join(["?"] * len(data))
+    with get_conn() as conn:
+        cur = conn.execute(f"INSERT INTO projects({cols}) VALUES({marks})",
+                           list(data.values()))
+        return cur.lastrowid
+
+
+def update_project(pid: int, data: dict):
+    sets = ",".join(f"{k}=?" for k in data)
+    with get_conn() as conn:
+        conn.execute(f"UPDATE projects SET {sets} WHERE id=?",
+                     list(data.values()) + [pid])
+
+
+def delete_project(pid: int):
+    with get_conn() as conn:
+        conn.execute("DELETE FROM projects WHERE id=?", (pid,))
+        conn.execute("DELETE FROM results WHERE project_id=?", (pid,))
+        conn.execute("DELETE FROM scan_runs WHERE project_id=?", (pid,))
+        conn.execute("DELETE FROM ledger WHERE project_id=?", (pid,))
+
+
+def get_project(pid: int) -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_projects(owner: str | None = None) -> list[dict]:
+    """列出项目. owner 指定则只返回该用户的; None=全部(调度器/管理员用)."""
+    with get_conn() as conn:
+        if owner is None:
+            rows = conn.execute("SELECT * FROM projects ORDER BY id").fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM projects WHERE owner=? ORDER BY id",
+                                (owner,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ============ 扫描任务 ============
+def create_run(project_id: int, run_id: str) -> int:
+    with get_conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO scan_runs(project_id, run_id, status, started_at)
+               VALUES(?, ?, 'running', ?)""",
+            (project_id, run_id, time.strftime("%Y-%m-%d %H:%M:%S")))
+        return cur.lastrowid
+
+
+def finish_run(project_id: int, run_id: str, status: str,
+               total_assets: int, summary: str, report: str = ""):
+    with get_conn() as conn:
+        conn.execute(
+            """UPDATE scan_runs SET status=?, finished_at=?, total_assets=?,
+               summary=?, report=? WHERE project_id=? AND run_id=?""",
+            (status, time.strftime("%Y-%m-%d %H:%M:%S"),
+             total_assets, summary, report, project_id, run_id))
+
+
+def list_runs(project_id: int, limit: int = 50) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT * FROM scan_runs WHERE project_id=?
+               ORDER BY id DESC LIMIT ?""",
+            (project_id, limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def latest_run(project_id: int) -> dict | None:
+    runs = list_runs(project_id, 1)
+    return runs[0] if runs else None
+
+
+def find_run(run_id: str) -> dict | None:
+    """按 run_id 查任务(不限定项目)."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM scan_runs WHERE run_id=?",
+                           (run_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def set_run_status(run_id: str, status: str) -> bool:
+    """只更新还在跑(或暂停)的任务状态, 已终态的不动."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            """UPDATE scan_runs SET status=?
+               WHERE run_id=? AND status IN ('running','paused')""",
+            (status, run_id))
+        return cur.rowcount > 0
+
+
+def delete_run(run_id: str) -> bool:
+    """删除任务记录 + 该轮快照. 台账是累计视图, 不受影响."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT project_id FROM scan_runs WHERE run_id=?",
+                           (run_id,)).fetchone()
+        if not row:
+            return False
+        conn.execute("DELETE FROM results WHERE run_id=?", (run_id,))
+        conn.execute("DELETE FROM scan_runs WHERE run_id=?", (run_id,))
+    log.info("已删除任务 %s", run_id)
+    return True
+
+
+def get_run_assets(project_id: int, run_id: str) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT * FROM results WHERE project_id=? AND run_id=?
+               ORDER BY ip, port""",
+            (project_id, run_id)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def latest_two_finished_runs(project_id: int) -> tuple[dict | None, dict | None]:
+    """取最近两轮已完成的扫描, 供 diff"""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT * FROM scan_runs WHERE project_id=? AND status='done'
+               ORDER BY id DESC LIMIT 2""",
+            (project_id,)).fetchall()
+    if len(rows) == 2:
+        return dict(rows[1]), dict(rows[0])   # (上一轮, 本轮)
+    return None, None
+
+
+# ============ 资产快照 ============
+def new_run_id() -> str:
+    return time.strftime("%Y%m%d_%H%M%S")
+
+
+def save_assets(project_id: int, run_id: str, assets: list[dict]):
+    if not assets:
+        return
+    with get_conn() as conn:
+        conn.executemany(
+            """INSERT OR IGNORE INTO results
+               (project_id, run_id, source, ip, port, service, banner,
+                domain, title, server)
+               VALUES(:project_id, :run_id, :source, :ip, :port, :service,
+                      :banner, :domain, :title, :server)""",
+            [{**a, "project_id": project_id, "run_id": run_id} for a in assets])
+    log.info("项目 %s 本轮 [%s] 入库 %d 条资产", project_id, run_id, len(assets))
+
+
+# ============ 资产台账 (累计, 每轮扫描后 upsert) ============
+def _now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def upsert_ledger(project_id: int, entries: list[dict]) -> dict:
+    """把本轮资产并入台账, 做存活/未验证/下线三态维护 + 时间留痕.
+
+    口径:
+    - verified=1(本地探活/Web/DNS 验证过) -> alive, 清空下线时间
+    - verified=0(仅 FOFA/备案 第三方)      -> unverified, 不计存活
+    - 历史验证过、本轮只被第三方提到        -> 仍 alive(无证据说明它死了, 不误杀)
+    - 曾 alive、本轮完全没出现              -> offline, 记录 offline_at
+    - unverified 且一直没出现               -> 保持 unverified(从未证实存活, 谈不上下线)
+
+    first_seen 只在首次写入; last_seen 每轮刷新; 新上线可据 first_seen 识别.
+    """
+    now = _now()
+    current = {e["asset"] for e in entries}
+    with get_conn() as conn:
+        # 1. 本轮没出现的存活资产 -> 下线, 记下线时间(已是 offline 的保留原时间)
+        for r in conn.execute(
+                "SELECT id, asset FROM ledger "
+                "WHERE project_id=? AND status='alive' AND COALESCE(manual,0)=0",
+                (project_id,)).fetchall():
+            if r["asset"] not in current:
+                conn.execute(
+                    "UPDATE ledger SET status='offline', offline_at=? WHERE id=?",
+                    (now, r["id"]))
+        # 2. 本轮出现的资产 upsert
+        conn.executemany(
+            """INSERT INTO ledger
+               (project_id, atype, asset, domain, source, title, ip, port,
+                service, banner, category, url, tech, favicon, origin,
+                verified, ownership, status, first_seen, last_seen, offline_at, manual)
+               VALUES(:project_id, :atype, :asset, :domain, :source, :title,
+                      :ip, :port, :service, :banner, :category, :url, :tech,
+                      :favicon, :origin, :verified, :ownership,
+                      CASE WHEN :verified=1 THEN 'alive' ELSE 'unverified' END,
+                      :now, :now, '', 0)
+               ON CONFLICT(project_id, asset) DO UPDATE SET
+                 -- manual=1 的资产由人工维护分类/状态, 扫描只刷新 source 和 last_seen
+                 atype=CASE WHEN ledger.manual=1 THEN ledger.atype ELSE excluded.atype END,
+                 domain=CASE WHEN ledger.manual=1 THEN ledger.domain
+                             WHEN excluded.domain!='' THEN excluded.domain ELSE ledger.domain END,
+                 source=excluded.source,
+                 title=CASE WHEN ledger.manual=1 THEN ledger.title
+                            WHEN excluded.title!='' THEN excluded.title ELSE ledger.title END,
+                 ip=CASE WHEN ledger.manual=1 THEN ledger.ip ELSE excluded.ip END,
+                 port=CASE WHEN ledger.manual=1 THEN ledger.port ELSE excluded.port END,
+                 service=CASE WHEN ledger.manual=1 THEN ledger.service
+                              WHEN excluded.service!='' THEN excluded.service ELSE ledger.service END,
+                 banner=CASE WHEN ledger.manual=1 THEN ledger.banner
+                             WHEN excluded.banner!='' THEN excluded.banner ELSE ledger.banner END,
+                 category=CASE WHEN ledger.manual=1 THEN ledger.category
+                               WHEN excluded.category!='' THEN excluded.category ELSE ledger.category END,
+                 url=CASE WHEN ledger.manual=1 THEN ledger.url
+                          WHEN excluded.url!='' THEN excluded.url ELSE ledger.url END,
+                 tech=CASE WHEN ledger.manual=1 THEN ledger.tech
+                           WHEN excluded.tech!='' THEN excluded.tech ELSE ledger.tech END,
+                 favicon=CASE WHEN ledger.manual=1 THEN ledger.favicon
+                              WHEN excluded.favicon!='' THEN excluded.favicon ELSE ledger.favicon END,
+                 origin=CASE WHEN ledger.manual=1 THEN ledger.origin
+                             WHEN excluded.origin!='' THEN excluded.origin ELSE ledger.origin END,
+                 ownership=CASE WHEN ledger.manual=1 THEN ledger.ownership
+                                WHEN ledger.ownership IN ('confirmed','excluded') THEN ledger.ownership
+                                WHEN excluded.ownership!='' THEN excluded.ownership
+                                ELSE ledger.ownership END,
+                 verified=CASE WHEN ledger.manual=1 THEN ledger.verified
+                               WHEN ledger.verified=1 OR excluded.verified=1 THEN 1 ELSE 0 END,
+                 status=CASE WHEN ledger.manual=1 THEN ledger.status
+                             WHEN excluded.verified=1 THEN 'alive'
+                             WHEN ledger.verified=1 THEN 'alive'
+                             ELSE 'unverified' END,
+                 offline_at=CASE WHEN ledger.manual=1 THEN ledger.offline_at
+                                 WHEN excluded.verified=1 OR ledger.verified=1 THEN ''
+                                 ELSE ledger.offline_at END,
+                 first_seen=COALESCE(ledger.first_seen, :now),
+                 last_seen=:now""",
+            [{**e, "project_id": project_id, "now": now,
+              "verified": int(e.get("verified") or 0),
+              "category": e.get("category") or "", "url": e.get("url") or "",
+              "tech": e.get("tech") or "", "favicon": e.get("favicon") or "",
+              "origin": e.get("origin") or "", "ownership": e.get("ownership") or ""}
+             for e in entries])
+        def cnt(cond, *a):
+            return conn.execute(
+                "SELECT COUNT(*) c FROM ledger WHERE project_id=?" + cond,
+                (project_id,) + a).fetchone()["c"]
+        alive = cnt(" AND status='alive'")
+        unverified = cnt(" AND status='unverified'")
+        offline = cnt(" AND status='offline'")
+    log.info("台账更新: 存活 %d, 未验证 %d, 下线 %d", alive, unverified, offline)
+    return {"alive": alive, "unverified": unverified, "offline": offline}
+
+
+def list_ledger(project_id: int, q: str = "", source: str = "",
+                status: str = "", atype: str = "", category: str = "",
+                origin: str = "", ownership: str = "",
+                limit: int = 2000) -> dict:
+    """带筛选的台账查询. 返回 {rows, total}
+
+    origin    : c_segment -> 只看 C 段捞回来的资产
+    ownership : confirmed / pending / excluded; 不传时默认隐藏已排除的
+    """
+    where = ["project_id=?"]
+    args: list = [project_id]
+    if q:
+        where.append("(asset LIKE ? OR domain LIKE ? OR title LIKE ? OR ip LIKE ?"
+                     " OR banner LIKE ? OR service LIKE ? OR url LIKE ?"
+                     " OR tech LIKE ?)")
+        kw = f"%{q}%"
+        args += [kw, kw, kw, kw, kw, kw, kw, kw]
+    if source:
+        where.append("source=?")
+        args.append(source)
+    # 状态多选: status 支持逗号分隔多值, 如 'alive,offline'
+    #   - 具体状态(alive/unverified/offline) -> status IN (...)
+    #   - 'new' 新上线(时间维度)             -> first_seen >= 最近一轮开始时间
+    #   - 'all' / 空                          -> 不限状态
+    #   - new 与具体状态同时给出时取交集(AND): "这轮新增的存活资产"
+    statuses = [s.strip() for s in str(status or "").split(",") if s.strip()]
+    if statuses and "all" not in statuses:
+        if "new" in statuses:
+            where.append("""first_seen IS NOT NULL AND first_seen >= COALESCE(
+                (SELECT started_at FROM scan_runs
+                 WHERE project_id=? AND status IN ('done','stopped')
+                 ORDER BY started_at DESC LIMIT 1), '9999')""")
+            args.append(project_id)
+            statuses = [s for s in statuses if s != "new"]
+        if statuses:
+            where.append("status IN (%s)" % ",".join("?" * len(statuses)))
+            args.extend(statuses)
+    if category:
+        if category == "other":
+            where.append("(category='' OR category='other')")
+        else:
+            where.append("category=?")
+            args.append(category)
+    if origin:
+        where.append("origin=?")
+        args.append(origin)
+    if ownership:
+        where.append("ownership=?")
+        args.append(ownership)
+    else:
+        # 默认不显示用户已明确排除的资产
+        where.append("(ownership IS NULL OR ownership!='excluded')")
+    if atype:
+        if atype == "子域名":
+            where.append("atype='域名' AND asset!=domain")
+        elif atype == "C段":
+            # 兼容老数据: 旧版用 origin='c_segment' 标记 C 段资产
+            where.append("(atype='C段' OR origin='c_segment')")
+        else:
+            where.append("atype=?")
+            args.append(atype)
+    cond = " AND ".join(where)
+    with get_conn() as conn:
+        total = conn.execute(f"SELECT COUNT(*) c FROM ledger WHERE {cond}",
+                             args).fetchone()["c"]
+        rows = conn.execute(
+            f"""SELECT * FROM ledger WHERE {cond}
+                ORDER BY status='alive' DESC, last_seen DESC, id DESC LIMIT ?""",
+            args + [limit]).fetchall()
+    return {"rows": [dict(r) for r in rows], "total": total}
+
+
+def ledger_stats(project_id: int) -> dict:
+    """统计卡片: 全部/域名/端口/存活/下线/独立IP/子域名 + 按服务类别"""
+    with get_conn() as conn:
+        def one(sql, *a):
+            return conn.execute(sql, (project_id,) + a).fetchone()["c"]
+        return {
+            "all": one("SELECT COUNT(*) c FROM ledger WHERE project_id=?"),
+            "domain": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND atype='域名'"),
+            "port": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND atype='端口'"),
+            "alive": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND status='alive'"),
+            "unverified": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND status='unverified'"),
+            "offline": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND status='offline'"),
+            # 新上线: 最近一轮扫描才首次发现的(first_seen >= 最近一轮开始时间)
+            "new": one("""SELECT COUNT(*) c FROM ledger
+                          WHERE project_id=? AND first_seen IS NOT NULL
+                            AND first_seen >= COALESCE(
+                              (SELECT started_at FROM scan_runs
+                               WHERE project_id=? AND status IN ('done','stopped')
+                               ORDER BY started_at DESC LIMIT 1), '9999')""",
+                       project_id),
+            "ip": one("SELECT COUNT(DISTINCT ip) c FROM ledger WHERE project_id=? AND ip!=''"),
+            "sub": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND atype='域名' AND asset!=domain"),
+            "web": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND category='web'"),
+            "database": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND category='database'"),
+            "storage": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND category='storage'"),
+            "app": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND category='app'"),
+            "miniapp": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND category='miniapp'"),
+            "official": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND category='official'"),
+            "remote": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND category='remote'"),
+            "c_asset": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND atype='C段'"),
+            "other": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND (category='' OR category='other')"),
+            "c_segment": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND origin='c_segment' AND (ownership IS NULL OR ownership!='excluded')"),
+            "pending": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND ownership='pending'"),
+            "confirmed": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND ownership='confirmed'"),
+        }
+
+
+def ledger_sources(project_id: int) -> list[str]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT source FROM ledger WHERE project_id=? AND source!=''",
+            (project_id,)).fetchall()
+    return [r["source"] for r in rows]
+
+
+def set_ledger_ownership(project_id: int, row_id: int, value: str) -> bool:
+    """人工标记归属: confirmed(是我们的) / pending(待确认) / excluded(排除)."""
+    if value not in ("confirmed", "pending", "excluded"):
+        return False
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE ledger SET ownership=? WHERE id=? AND project_id=?",
+            (value, row_id, project_id))
+        return cur.rowcount > 0
+
+
+def delete_ledger_row(project_id: int, row_id: int) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM ledger WHERE id=? AND project_id=?",
+                           (row_id, project_id))
+        return cur.rowcount > 0
+
+
+# ============ 存活复检 ============
+def recheck_targets(project_id: int, scope: str = "all") -> list[dict]:
+    """复检候选资产。scope: all / alive / unverified / offline。
+
+    只返回能探活的字段, 由调用方按 atype 分流(端口做 TCP 探活, 域名做 DNS)。
+    用户已明确排除(excluded)的资产不参与, 避免反复探测别人的资产。
+    """
+    where = ["project_id=?"]
+    args: list = [project_id]
+    if scope in ("alive", "unverified", "offline"):
+        where.append("status=?")
+        args.append(scope)
+    where.append("(ownership IS NULL OR ownership!='excluded')")
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, atype, asset, ip, port, status, verified, offline_at "
+            "FROM ledger WHERE " + " AND ".join(where), args).fetchall()
+    return [dict(r) for r in rows]
+
+
+def recheck_apply(project_id: int, changes: list[dict]) -> int:
+    """批量写回复检结果。changes: [{id,status,verified,offline_at,last_seen}]"""
+    if not changes:
+        return 0
+    with get_conn() as conn:
+        conn.executemany(
+            "UPDATE ledger SET status=:status, verified=:verified,"
+            " offline_at=:offline_at,"
+            " last_seen=COALESCE(:last_seen, last_seen)"
+            " WHERE id=:id AND project_id=:pid",
+            [{**c, "pid": project_id} for c in changes])
+    log.info("复检写回 %d 条 (项目 %d)", len(changes), project_id)
+    return len(changes)
+
+
+# ============ 台账手工维护(添加 / 改标签) ============
+def _infer_atype(asset: str, given: str = "") -> str:
+    """推断资产分类: 端口 / C段 / 域名。显式给定优先。"""
+    import ipaddress
+    if given in ATYPES:
+        return given
+    a = str(asset or "").strip()
+    if "/" in a:
+        try:
+            ipaddress.ip_network(a, strict=False)
+            return "C段"
+        except ValueError:
+            pass
+    host = a
+    if a.count(":") == 1 and a.rsplit(":", 1)[1].isdigit():
+        host = a.rsplit(":", 1)[0]
+    try:
+        ipaddress.ip_address(host)
+        return "端口"
+    except ValueError:
+        return "域名"
+
+
+def _norm_port(v) -> int:
+    try:
+        return int(v) if v not in (None, "") else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def add_ledger_asset(project_id: int, d: dict) -> dict:
+    """手工新增资产。已存在则转为人工接管(manual=1)并更新填写的字段。
+
+    返回 {"ok":True,"id":..,"asset":..} 或 {"error":..}
+    """
+    asset = str(d.get("asset") or "").strip()
+    if not asset:
+        return {"error": "资产标识不能为空"}
+    status = str(d.get("status") or "unverified").strip()
+    if status not in STATUSES:
+        return {"error": "状态不合法: %s" % status}
+    category = str(d.get("category") or "").strip()
+    if category and category not in SERVICES:
+        return {"error": "服务分类不合法: %s" % category}
+    atype = _infer_atype(asset, str(d.get("atype") or ""))
+    port = _norm_port(d.get("port")) or (
+        int(asset.rsplit(":", 1)[1]) if asset.count(":") == 1
+        and asset.rsplit(":", 1)[1].isdigit() else 0)
+    ip = str(d.get("ip") or "").strip()
+    if not ip:
+        ip = asset.split(":", 1)[0] if atype in ("端口", "C段") else ""
+    now = _now()
+    row = {
+        "project_id": project_id, "asset": asset, "atype": atype,
+        "domain": str(d.get("domain") or "").strip(),
+        "source": "手工添加", "title": str(d.get("title") or "").strip(),
+        "ip": ip, "port": port,
+        "service": str(d.get("service") or "").strip(),
+        "category": category,
+        "url": str(d.get("url") or "").strip(),
+        "tech": str(d.get("tech") or "").strip(),
+        "verified": 1 if status == "alive" else 0,
+        "status": status, "now": now,
+    }
+    with get_conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO ledger
+               (project_id, atype, asset, domain, source, title, ip, port,
+                service, category, url, tech, verified, status,
+                first_seen, last_seen, offline_at, manual)
+               VALUES(:project_id, :atype, :asset, :domain, :source, :title,
+                      :ip, :port, :service, :category, :url, :tech,
+                      :verified, :status, :now, :now, '', 1)
+               ON CONFLICT(project_id, asset) DO UPDATE SET
+                 atype=excluded.atype, title=excluded.title,
+                 domain=CASE WHEN excluded.domain!='' THEN excluded.domain ELSE ledger.domain END,
+                 ip=excluded.ip, port=excluded.port,
+                 service=excluded.service, category=excluded.category,
+                 url=excluded.url, tech=excluded.tech,
+                 verified=excluded.verified, status=excluded.status,
+                 offline_at=CASE WHEN excluded.status='alive' THEN '' ELSE ledger.offline_at END,
+                 source=excluded.source, last_seen=:now, manual=1""", row)
+        rid = cur.lastrowid
+        if not rid:
+            rid = conn.execute(
+                "SELECT id FROM ledger WHERE project_id=? AND asset=?",
+                (project_id, asset)).fetchone()["id"]
+    log.info("台账手工添加: %s (项目 %d, %s)", asset, project_id, status)
+    return {"ok": True, "id": rid, "asset": asset, "atype": atype}
+
+
+def update_ledger_asset(project_id: int, row_id: int, d: dict) -> dict:
+    """改单条资产的标签: 状态 / 服务分类 / 资产分类 / 基本信息。
+    只允许白名单字段, 全部写回后 manual=1, 防止下一轮扫描覆盖。"""
+    fields, args = [], []
+    if "status" in d:
+        st = str(d["status"]).strip()
+        if st not in STATUSES:
+            return {"error": "状态不合法: %s" % st}
+        fields += ["status=?", "verified=?",
+                   "offline_at=CASE WHEN ?='alive' THEN '' ELSE offline_at END"]
+        args += [st, 1 if st == "alive" else 0, st]
+    if "category" in d:
+        cat = str(d["category"] or "").strip()
+        if cat and cat not in SERVICES:
+            return {"error": "服务分类不合法: %s" % cat}
+        fields.append("category=?"); args.append(cat)
+    if "atype" in d:
+        at = str(d["atype"] or "").strip()
+        if at not in ATYPES:
+            return {"error": "资产分类不合法: %s" % at}
+        fields.append("atype=?"); args.append(at)
+    for k in ("title", "domain", "ip", "service", "url", "tech"):
+        if k in d:
+            fields.append("%s=?" % k); args.append(str(d[k] or "").strip())
+    if "port" in d:
+        fields.append("port=?"); args.append(_norm_port(d["port"]))
+    if not fields:
+        return {"error": "没有可更新的字段"}
+    fields.append("manual=1")
+    args += [row_id, project_id]
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE ledger SET %s WHERE id=? AND project_id=?" % ",".join(fields),
+            args)
+        if cur.rowcount == 0:
+            return {"error": "资产不存在"}
+    return {"ok": True, "id": row_id}
+
+
+# ============ 基础资产种子池 ============
+def add_seeds(project_id: int, items: list[dict]) -> int:
+    """写入基础资产种子(去重). items: [{asset, atype, source, title}]."""
+    if not items:
+        return 0
+    now = _now()
+    rows = []
+    seen = set()
+    for it in items:
+        a = str(it.get("asset") or "").strip()
+        if not a or a in seen:
+            continue
+        seen.add(a)
+        rows.append({
+            "project_id": project_id, "asset": a,
+            "atype": it.get("atype") or ("ip" if _is_ip(a) else "域名"),
+            "source": it.get("source") or "", "title": it.get("title") or "",
+            "now": now,
+        })
+    if not rows:
+        return 0
+    with get_conn() as conn:
+        before = conn.execute(
+            "SELECT COUNT(*) c FROM seeds WHERE project_id=?", (project_id,)).fetchone()["c"]
+        conn.executemany(
+            """INSERT INTO seeds(project_id, asset, atype, source, title, first_seen)
+               VALUES(:project_id, :asset, :atype, :source, :title, :now)
+               ON CONFLICT(project_id, asset) DO UPDATE SET
+                 source=excluded.source, title=excluded.title""", rows)
+        after = conn.execute(
+            "SELECT COUNT(*) c FROM seeds WHERE project_id=?", (project_id,)).fetchone()["c"]
+    log.info("种子池新增 %d 条 (累计 %d)", after - before, after)
+    return after - before
+
+
+def list_seeds(project_id: int) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM seeds WHERE project_id=? ORDER BY atype, asset",
+            (project_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def clear_seeds(project_id: int) -> int:
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM seeds WHERE project_id=?", (project_id,))
+    return cur.rowcount
+
+
+def _is_ip(s: str) -> bool:
+    import ipaddress
+    try:
+        ipaddress.ip_address(s)
+        return True
+    except ValueError:
+        return False
+
+
+def import_assets(project_id: int, text: str) -> dict:
+    """导入基础资产: 自动识别工信部备案响应包, 否则按每行一个域名/ip 导入.
+
+    导入的资产只进「种子池」, 不写台账 —— 种子是分析的起点(驱动子域名/
+    端口), 台账只放扫描真正发现的结果。两者分层, 不混在一起。
+
+    返回 {"imported": n, "kind": "beian"/"text", "meta": {...}}
+    """
+    from . import beian_import
+
+    # 先试备案响应包
+    b_entries, meta = beian_import.parse_icp_response(text)
+    if b_entries:
+        # 备案资产直接进种子池, 作为后续子域名/端口分析的起点
+        add_seeds(project_id, [
+            {"asset": e["asset"], "atype": "ip" if e.get("ip") else "域名",
+             "source": "工信部备案", "title": e.get("title") or ""}
+            for e in b_entries])
+        log.info("备案响应导入 %d 条资产到种子池", len(b_entries))
+        return {"imported": len(b_entries), "kind": "beian", "meta": meta}
+
+    # 回退: 普通文本, 每行一个。严格校验, 别把 HTTP 头/JSON 片段当域名收进来。
+    from . import targets as _tgt
+    entries = []
+    skipped = 0
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        # 剥掉 URL 的协议和路径, 只留 host[:port]
+        if s.startswith(("http://", "https://")):
+            from urllib.parse import urlparse
+            s = urlparse(s).hostname or ""
+        # 明显的非资产行: 含空格 / JSON 开头符号 -> 跳过
+        # (HTTP 头如 "Content-Type: application/json" 含空格, 这里就被挡掉)
+        if not s or any(ch.isspace() for ch in s) or s[0] in "{[\"'<":
+            skipped += 1
+            continue
+        if ":" in s and s.rsplit(":", 1)[1].isdigit():
+            ip, port = s.rsplit(":", 1)
+            if not (_tgt.is_ip(ip) or _tgt.DOMAIN.fullmatch(ip)):
+                skipped += 1
+                continue
+            entries.append({"atype": "端口", "asset": f"{ip}:{port}",
+                            "domain": "", "source": "导入", "title": "",
+                            "ip": ip, "port": int(port), "service": "",
+                            "banner": ""})
+        elif _tgt.is_ip(s):
+            entries.append({"atype": "其他", "asset": s, "domain": "",
+                            "source": "导入", "title": "", "ip": s,
+                            "port": 0, "service": "", "banner": ""})
+        elif _tgt.DOMAIN.fullmatch(s):
+            entries.append({"atype": "域名", "asset": s, "domain": s,
+                            "source": "导入", "title": "", "ip": "",
+                            "port": 0, "service": "", "banner": ""})
+        else:
+            skipped += 1
+    if skipped:
+        log.info("导入跳过 %d 行非法资产(HTTP头/JSON片段等)", skipped)
+    if not entries:
+        return {"imported": 0, "kind": "text", "meta": {}}
+    # 只写种子池, 不写台账(见函数头说明)
+    add_seeds(project_id, [
+        {"asset": e["asset"], "atype": "ip" if e.get("ip") else "域名",
+         "source": "导入", "title": ""}
+        for e in entries])
+    log.info("导入 %d 条资产到种子池", len(entries))
+    return {"imported": len(entries), "kind": "text", "meta": {}}

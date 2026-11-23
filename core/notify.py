@@ -1,0 +1,69 @@
+# -*- coding: utf-8 -*-
+"""通知模块: 钉钉 / 企业微信 webhook, 没配置就跳过 (零依赖 urllib 实现)"""
+from __future__ import annotations
+import logging
+
+from . import webclient
+
+log = logging.getLogger("asset_monitor")
+
+
+def push_dingtalk(webhook: str, text: str):
+    if not webhook:
+        return
+    try:
+        resp = webclient.http_post_json(webhook, {
+            "msgtype": "text",
+            "text": {"content": text[:5000]},   # 钉钉限制, 截断
+        }, timeout=15)
+        log.info("钉钉推送: %s", resp.get("errcode"))
+    except Exception as e:
+        log.warning("钉钉推送失败: %s", e)
+
+
+def push_wecom(webhook: str, text: str):
+    if not webhook:
+        return
+    try:
+        resp = webclient.http_post_json(webhook, {
+            "msgtype": "text",
+            "text": {"content": text[:2000]},   # 企微限制 2048 字节
+        }, timeout=15)
+        log.info("企微推送: %s", resp.get("errcode"))
+    except Exception as e:
+        log.warning("企微推送失败: %s", e)
+
+
+def _markdown_payload(kind: str, title: str, text: str) -> dict | None:
+    """按平台组装 markdown 消息体 (两种机器人都支持 markdown)。"""
+    if kind == "dingtalk":
+        return {"msgtype": "markdown",
+                "markdown": {"title": title[:40], "text": text[:4000]}}
+    if kind == "wecom":
+        return {"msgtype": "markdown",
+                "markdown": {"content": text[:4000]}}
+    return None
+
+
+def push_markdown(kind: str, webhook: str, title: str, text: str) -> tuple[bool, str]:
+    """按平台推送 markdown 消息。返回 (是否成功, 错误说明)。"""
+    url = (webhook or "").strip()
+    if not url:
+        return False, "未填写 Webhook 地址"
+    payload = _markdown_payload(kind, title, text)
+    if payload is None:
+        return False, "推送平台不支持: %s" % kind
+    try:
+        resp = webclient.http_post_json(url, payload, timeout=15)
+        errcode = resp.get("errcode", 0)
+        if str(errcode) not in ("0", "None"):
+            return False, str(resp.get("errmsg") or resp)
+        return True, ""
+    except Exception as e:
+        log.warning("webhook 推送失败(%s): %s", kind, e)
+        return False, str(e)
+
+
+def notify_all(cfg: dict, text: str):
+    push_dingtalk(cfg.get("dingtalk_webhook", ""), text)
+    push_wecom(cfg.get("wecom_webhook", ""), text)
