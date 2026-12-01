@@ -2137,7 +2137,7 @@ async function loadLedger(){
     acts.push(`<button class="mini danger" onclick="delRow(${r.id})">删除</button>`);
     return `<tr>
     <td>${catCell}</td>
-    <td class="td-asset" title="${esc(r.asset)}">${esc(r.asset)}${r.domain&&r.domain!==r.asset?`<i class="sub2" title="归属域名">▸ ${esc(r.domain)}</i>`:''}</td>
+    <td class="td-asset" title="${esc(r.asset)}">${esc(r.asset)}${r.domain&&r.domain!==r.asset?`<i class="sub2" title="归属域名">归属 ${esc(r.domain)}</i>`:''}</td>
     <td class="td-title">${esc(r.title||'-')}${r.url?`<i title="${esc(r.url)}">${esc(r.url)}</i>`:''}</td>
     <td>${tech||'-'}</td>
     <td class="mono">${esc(r.ip||'-')}${r.port?':'+r.port:''}</td>
