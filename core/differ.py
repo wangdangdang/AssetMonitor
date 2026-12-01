@@ -15,17 +15,59 @@ log = logging.getLogger("asset_monitor")
 
 
 def _port_key(a: dict) -> tuple:
-    return (a["ip"], a["port"])
+    """端口资产的唯一键.
+
+    域名探测出来的端口带 domain(ip 只是它解析到哪台机器), 必须用 domain 做键:
+    同一台服务器上并存多个域名时, 用 ip 做键会让它们互相覆盖, 差异对比就会
+    天天误报"关闭 + 新增"。IP 资产没有 domain, 仍然按 ip 做键。
+    """
+    d = (a.get("domain") or "").strip()
+    if d:
+        return (d, a["port"])
+    return (a.get("ip") or "", a["port"])
 
 
 def _service_sig(a: dict) -> str:
     return f"{a['service']}|{a['banner']}".strip()
 
 
+def diff_dns(prev: list[dict], cur: list[dict]) -> dict:
+    """对比两轮解析记录快照.
+
+    返回:
+      added   : 本轮新增的记录      "a.com A 1.2.3.4"
+      removed : 上轮有本轮没有的    "a.com A 1.2.3.4"
+      changed : 同域名同类型换值了  "a.com A 1.2.3.4 -> 5.6.7.8"
+    """
+    pk = {(r["domain"], r["rtype"], r["value"]) for r in prev}
+    ck = {(r["domain"], r["rtype"], r["value"]) for r in cur}
+
+    added = sorted(f"{d} {t} {v}" for d, t, v in (ck - pk))
+    removed = sorted(f"{d} {t} {v}" for d, t, v in (pk - ck))
+
+    pv: dict[tuple, set] = {}
+    for r in prev:
+        pv.setdefault((r["domain"], r["rtype"]), set()).add(r["value"])
+    cv: dict[tuple, set] = {}
+    for r in cur:
+        cv.setdefault((r["domain"], r["rtype"]), set()).add(r["value"])
+
+    # 纯替换(旧值全没了, 新值全新)才算"值变化", 增删并存的不重复报
+    changed = []
+    for pair in sorted(pv.keys() & cv.keys()):
+        old, new = pv[pair], cv[pair]
+        if old == new or (old & new):
+            continue
+        changed.append("%s %s: %s -> %s" % (
+            pair[0], pair[1], ",".join(sorted(old)), ",".join(sorted(new))))
+
+    return {"added": added, "removed": removed, "changed": changed}
+
+
 def diff_runs(prev: list[dict], cur: list[dict]) -> dict:
     """对比两轮资产快照, 返回变化字典."""
-    prev_assets = [a for a in prev if a["port"] and a["ip"]]
-    cur_assets = [a for a in cur if a["port"] and a["ip"]]
+    prev_assets = [a for a in prev if a["port"] and (a["ip"] or a["domain"])]
+    cur_assets = [a for a in cur if a["port"] and (a["ip"] or a["domain"])]
     prev_ports = {_port_key(a): a for a in prev_assets}
     cur_ports = {_port_key(a): a for a in cur_assets}
 
@@ -89,6 +131,17 @@ def format_report(d: dict, prev_id: str, cur_id: str) -> str:
     if d["lost_domains"]:
         lines.append(f"\n[-] 下线子域名 ({len(d['lost_domains'])}):")
         lines += [f"  - {x}" for x in d["lost_domains"][:50]]
+
+    dns = d.get("dns") or {}
+    if dns.get("added"):
+        lines.append(f"\n[+] 新增解析记录 ({len(dns['added'])}):")
+        lines += [f"  + {x}" for x in dns["added"][:50]]
+    if dns.get("removed"):
+        lines.append(f"\n[-] 消失解析记录 ({len(dns['removed'])}):")
+        lines += [f"  - {x}" for x in dns["removed"][:50]]
+    if dns.get("changed"):
+        lines.append(f"\n[*] 解析值变化 ({len(dns['changed'])}):")
+        lines += [f"  * {x}" for x in dns["changed"][:50]]
 
     if len(lines) == 1:
         lines.append("无变化.")

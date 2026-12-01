@@ -52,6 +52,173 @@ def _merge_csv(*parts) -> str:
     return ",".join(out)
 
 
+STAGE_DESC = {
+    "beian": "公司名 → 备案号 → 备案资产（需要填公司名 + FOFA 账号）",
+    "fofa": "按域名 / 备案号查 FOFA 已收录资产",
+    "subdomain": "crt.sh + FOFA + DNS 爆破，扩出子域名",
+    "dnsrec": "采集 A / AAAA / CNAME / MX / NS / TXT 解析记录",
+    "cidr": "把填写的 C 段纳入 FOFA 查询",
+    "portscan": "IP 探自身端口；域名用域名直连探端口（不先转 IP）",
+    "web": "对开放端口抓标题 / 指纹 / favicon",
+    "shodan": "Shodan 补盲（需要 Shodan Key）",
+    "auto_cidr": "从已发现 IP 推导 /24 网段再查一遍",
+}
+
+
+def _build_plan(proj: dict) -> dict:
+    """收集预检: 本轮到底会拿哪些目标、跑哪些阶段、探多少次。
+
+    「一键收集」以前是个黑盒 —— 用户点完不知道扫的是什么。这里把
+    pipeline._pipeline 的合并规则复刻一份(项目配置 + 目标清单 + 种子池),
+    给前端做执行前的确认页, 规则变化时两边要一起改。
+    """
+    pid = proj.get("id")
+    st = targets.parse_stages(proj.get("stages"))
+
+    # ---- 1. 结构化字段 ----
+    src_domains = [d.strip().lower()
+                   for d in (proj.get("domains") or "").split(",") if d.strip()]
+    cidrs = [c.strip() for c in (proj.get("cidrs") or "").split(",") if c.strip()]
+    ips: list[str] = []
+    companies = [proj["company"]] if proj.get("company") else []
+    cfg_extra_ports: list[int] = []
+
+    # ---- 2. 目标清单(快速收集保存的混合文本) ----
+    tp = targets.parse_targets(proj.get("targets") or "")
+    for ip in tp["ips"]:
+        if ip not in ips:
+            ips.append(ip)
+    for d in tp["domains"]:
+        if d not in src_domains:
+            src_domains.append(d)
+    for c in tp["cidrs"]:
+        if c not in cidrs:
+            cidrs.append(c)
+    for comp in tp["companies"]:
+        if comp not in companies:
+            companies.append(comp)
+    cfg_extra_ports += tp["extra_ports"]
+
+    n_cfg_domains, n_cfg_ips = len(src_domains), len(ips)
+
+    # ---- 3. 种子池 ----
+    try:
+        seeds = store.list_seeds(pid) if pid else []
+    except Exception:
+        seeds = []
+    n_seed_dom = n_seed_ip = n_seed_skip = 0
+    for sd in seeds:
+        a = str(sd.get("asset") or "").strip()
+        if not a:
+            continue
+        if targets.is_ip(a):
+            if a not in ips:
+                ips.append(a)
+                n_seed_ip += 1
+        elif ":" in a:
+            n_seed_skip += 1        # IPv6, 保留不分析
+        elif targets.classify(a) != "domain":
+            n_seed_skip += 1        # APP / 小程序中文名
+        else:
+            rd = targets.root_domain(a) or a
+            if rd not in src_domains:
+                src_domains.append(rd)
+                n_seed_dom += 1
+
+    # ---- 4. 域名归一 + 拆出混在域名里的 IP / C 段 ----
+    domains: list[str] = []
+    for d in src_domains:
+        kind = targets.classify(d)
+        if kind == "ip":
+            if d not in ips:
+                ips.append(d)
+            continue
+        if kind == "cidr":
+            if d not in cidrs:
+                cidrs.append(d)
+            continue
+        rd = targets.root_domain(d) or d
+        if rd not in domains:
+            domains.append(rd)
+
+    # ---- 5. 规模 ----
+    ports_spec = str(proj.get("ports") or "top1000")
+    try:
+        n_ports = len(portscan.parse_ports(ports_spec))
+    except Exception:
+        n_ports = 0
+    if cfg_extra_ports:
+        n_ports += len(set(cfg_extra_ports))
+    n_scan_dom = len(domains) if st["portscan"] else 0
+    n_cidr_est = sum(1 for _ in cidrs) * 100     # C 段只扫 FOFA 查回且确认归属的, 按每段 100 估
+    probes = (len(ips) + n_scan_dom + n_cidr_est) * n_ports if st["portscan"] else 0
+
+    # ---- 6. 阶段可用性 ----
+    fofa_ready = bool(store.get_setting("fofa_email") and store.get_setting("fofa_key"))
+    shodan_ready = bool(store.get_setting("shodan_key"))
+    rows, warnings = [], []
+    for key in ("beian", "fofa", "subdomain", "dnsrec", "cidr",
+                "portscan", "web", "shodan", "auto_cidr"):
+        on = bool(st.get(key))
+        why = ""
+        if on:
+            if key == "beian" and not companies:
+                why = "未填公司名，跳过"
+            elif key == "beian" and not fofa_ready:
+                why = "未配置 FOFA，跳过"
+            elif key in ("fofa", "subdomain") and not domains and not companies:
+                why = "没有域名 / 公司名，跳过"
+            elif key == "fofa" and not fofa_ready:
+                why = "未配置 FOFA，跳过"
+            elif key == "subdomain" and not fofa_ready:
+                why = "无 FOFA 配额，仅 crt.sh + DNS 爆破"
+            elif key == "dnsrec" and not domains:
+                why = "没有域名，跳过"
+            elif key == "cidr" and not cidrs:
+                why = "未填 C 段，跳过"
+            elif key == "portscan" and not ips and not domains:
+                why = "没有探测目标，跳过"
+            elif key == "shodan" and not shodan_ready:
+                why = "未配置 Shodan Key，跳过"
+            elif key == "web" and not st["portscan"]:
+                why = "通常跟端口扫描一起用"
+        rows.append({"key": key, "label": targets.STAGE_LABELS.get(key, key),
+                     "on": on, "desc": STAGE_DESC.get(key, ""), "note": why})
+
+    if not fofa_ready:
+        warnings.append("未配置 FOFA 账号：备案反查 / FOFA 查询会跳过（设置 → 全局账号）")
+    if st["portscan"] and not ips and not domains:
+        warnings.append("没有任何可探测目标：先在「基础资产」加目标，或填项目配置")
+    if probes >= 500000:
+        warnings.append("规模较大（%s 次探测），全端口扫大网段会很慢" % f"{probes:,}")
+    if not proj.get("interval_hours"):
+        warnings.append("未开启自动监测：只在手动点「开始收集」时跑")
+
+    last = store.latest_run(pid) if pid else None
+    return {
+        "project": {"id": pid, "name": proj.get("name") or "",
+                    "ports": ports_spec, "concurrency": proj.get("concurrency"),
+                    "timeout": proj.get("timeout"),
+                    "interval_hours": proj.get("interval_hours") or 0},
+        "targets": {
+            "domains": domains, "ips": ips, "cidrs": cidrs, "companies": companies,
+            "from_config": {"domains": n_cfg_domains, "ips": n_cfg_ips},
+            "from_seeds": {"total": len(seeds), "domains": n_seed_dom,
+                           "ips": n_seed_ip, "skipped": n_seed_skip},
+        },
+        "stages": rows,
+        "ports": {"spec": ports_spec, "count": n_ports},
+        "estimate": {"probes": probes,
+                     "minutes": max(1, int(probes / 500 / 60)) if probes else 0},
+        "last_run": ({"run_id": last.get("run_id"), "started_at": last.get("started_at"),
+                      "status": last.get("status"), "total": last.get("total_assets")}
+                     if last else None),
+        "warnings": warnings,
+        "ready": bool(probes or (st["beian"] and companies) or st["dnsrec"]
+                      or st["subdomain"] or st["fofa"]),
+    }
+
+
 # ============ ICP 定时查询配置(存 settings 表, 与项目扫描调度共用同一线程) ============
 ICP_SCHED_KEY = "icp_schedules"
 ICP_SCHED_LOCK = threading.Lock()   # 保护 读-改-写, 避免调度线程与 HTTP 线程互相覆盖
@@ -409,6 +576,7 @@ class Handler(BaseHTTPRequestHandler):
                     p["running"] = pipeline.is_running(p["id"])
                     p["queued"] = pipeline.is_queued(p["id"])
                     p["runs_count"] = len(store.list_runs(p["id"], 999))
+                    p["seeds"] = store.count_seeds(p["id"])
                     out.append(p)
                 self._json(out)
 
@@ -420,6 +588,13 @@ class Handler(BaseHTTPRequestHandler):
                     p["queued"] = pipeline.is_queued(p["id"])
                     out.append(p)
                 self._json(out)
+
+            # 收集预检: 本轮会扫什么 / 跑哪些阶段 / 规模多大
+            elif self._pid("/plan") is not None:
+                pid = self._pid("/plan")
+                if not self._check_project(pid):
+                    return
+                self._json(_build_plan(store.get_project(pid) or {}))
 
             # 存活复检进度
             elif self._pid("/recheck") is not None:
@@ -477,6 +652,17 @@ class Handler(BaseHTTPRequestHandler):
                         "by_source": by_source,
                     },
                 })
+
+            # 域名解析记录: 最近一轮快照 + 与上一轮对比(新增/变化/消失)
+            elif path.startswith("/api/dns/"):
+                m = re.fullmatch(r"/api/dns/(\d+)", path)
+                if not m:
+                    self._json({"error": "bad path"}, 400)
+                    return
+                if not self._check_project(int(m.group(1))):
+                    return
+                self._json(store.list_dns_view(
+                    int(m.group(1)), q=qs.get("q", [""])[0]))
 
             # 台账导出 CSV
             elif self._pid("/export") is not None:
@@ -799,6 +985,9 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     n_ports = 0
                 n_ips = len(fields["ips"])
+                # 域名也要探端口(用域名直连), 一起算进规模估算, 别让用户
+                # 以为只扫了那几个 IP
+                n_doms = len(fields["domains"]) if st["portscan"] else 0
                 cidr_note = ""
                 if parsed["cidrs"]:
                     # C 段不会整段扫端口(只扫 FOFA 查回、且能确认归属的资产 IP),
@@ -806,15 +995,19 @@ class Handler(BaseHTTPRequestHandler):
                     n_ips += 100 * len(parsed["cidrs"])
                     cidr_note = ("（C 段按每段约 100 个资产估算，"
                                  "不是整段 256 个；且只扫能确认归属的）")
-                est_probes = n_ips * n_ports
+                if n_doms:
+                    cidr_note += "（域名按 %d 个估算，子域名会在此基础上增加）" % n_doms
+                est_probes = (n_ips + n_doms) * n_ports
                 if est_probes >= 500000 and not body.get("confirm"):
                     mins = max(1, int(est_probes / 500 / 60))
                     self._json({
                         "need_confirm": True,
-                        "estimate": {"ips": n_ips, "ports": n_ports,
+                        "estimate": {"ips": n_ips, "domains": n_doms,
+                                     "ports": n_ports,
                                      "probes": est_probes, "minutes": mins},
-                        "msg": "预计 %d 次探测（%d 个 IP × %d 个端口），约 %d 分钟%s"
-                               % (est_probes, n_ips, n_ports, mins, cidr_note),
+                        "msg": "预计 %d 次探测（%d 个 IP + %d 个域名，各 × %d 个端口），"
+                               "约 %d 分钟%s"
+                               % (est_probes, n_ips, n_doms, n_ports, mins, cidr_note),
                     })
                     return
 
@@ -898,7 +1091,17 @@ class Handler(BaseHTTPRequestHandler):
                 pid = self._pid("/scan")
                 if not self._check_project(pid):
                     return
-                self._json({"started": pipeline.run_scan_async(pid)})
+                body = self._body()
+                override = {}
+                # 收集前确认页可以临时改端口 / 阶段（只对本轮生效，不改项目配置）
+                if body.get("ports"):
+                    override["ports"] = str(body["ports"]).strip()
+                if body.get("stages") is not None:
+                    override["stages"] = targets.stages_to_str(
+                        targets.parse_stages(body["stages"]))
+                started = pipeline.run_scan_async(pid, override or None)
+                self._json({"started": started,
+                            "error": "" if started else "该项目正在收集，请稍后"})
 
             elif self._pid() is not None:
                 if not self._check_project(self._pid()):
@@ -1366,26 +1569,38 @@ td{white-space:nowrap}
 td.td-title{white-space:normal}
 table.tbl-ledger{table-layout:fixed;min-width:0}
 table.tbl-ledger td{overflow:hidden;text-overflow:ellipsis}
-table.tbl-ledger th:nth-child(1){width:7%}
-table.tbl-ledger th:nth-child(2){width:14.5%}
-table.tbl-ledger th:nth-child(3){width:9%}
-table.tbl-ledger th:nth-child(4){width:12%}
-table.tbl-ledger th:nth-child(5){width:9.5%}
-table.tbl-ledger th:nth-child(6){width:11.5%}
-table.tbl-ledger th:nth-child(7){width:11.5%}
-table.tbl-ledger th:nth-child(8){width:6%}
-table.tbl-ledger th:nth-child(9){width:7.5%}
-table.tbl-ledger th:nth-child(3){width:9%}
-table.tbl-ledger th:nth-child(4){width:12%}
-table.tbl-ledger th:nth-child(10){width:12%}
+table.tbl-ledger th:nth-child(1){width:9%}
+table.tbl-ledger th:nth-child(2){width:18%}
+table.tbl-ledger th:nth-child(3){width:13%}
+table.tbl-ledger th:nth-child(4){width:8%}
+table.tbl-ledger th:nth-child(5){width:13%}
+table.tbl-ledger th:nth-child(6){width:13%}
+table.tbl-ledger th:nth-child(7){width:7%}
+table.tbl-ledger th:nth-child(8){width:9%}
+table.tbl-ledger th:nth-child(9){width:10%}
+table.tbl-plain{table-layout:fixed;min-width:0}
+table.tbl-plain td{overflow:hidden;text-overflow:ellipsis}
+table.tbl-plain td.td-title{white-space:normal}
 .own{display:block;font-size:10.5px;font-style:normal;margin-top:3px;white-space:nowrap}
 .own-confirmed{color:var(--green)}
 .own-pending{color:var(--amber)}
 .own-excluded{color:var(--dim);text-decoration:line-through}
 button.mini{padding:2px 6px;font-size:11px;border-radius:5px;line-height:1.5}
+.td-asset .sub2{display:block;font-style:normal;font-size:10.5px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;line-height:1.5}
 .tag-off{color:var(--dim)}
 /* ---- 概览卡片 ---- */
 .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}
+/* 概览工具条: 新建 / 快速收集 / 说明 */
+.obar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.obar .ohint{font-size:11.5px;color:var(--dim);margin-left:auto}
+.obar .ohint b{color:var(--muted);font-weight:500}
+/* 卡片上的「下一步」动作提示 */
+.pnext{font-size:11.5px;color:var(--muted);margin:-4px 0 2px;line-height:1.7}
+.pnext a{color:#6cb0ff;cursor:pointer;text-decoration:none}
+.pnext a:hover{text-decoration:underline}
+.pnext.todo{color:var(--amber)}
+.pnext.todo a{color:#e0b341}
+.pnext.warn{color:var(--red)}
 .pcard{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:15px}
 .pcard h3{font-size:14px;font-weight:500;margin-bottom:2px}
 .pcard .meta{font-size:11.5px;color:var(--dim);margin-bottom:10px}
@@ -1457,9 +1672,49 @@ label{display:block;font-size:11.5px;color:var(--dim);margin-bottom:4px}
 .projtabs button:hover{color:var(--text)}
 .projtabs button.on{color:#cfe3ff;border-bottom-color:var(--blue)}
 .projtabs .pj-name{font-size:11px;color:var(--dim);padding:9px 10px 9px 2px;white-space:nowrap;display:flex;align-items:center}
+.projtabs .tabcfg{margin-left:auto;background:none;border:none;color:var(--muted);font-size:12px;padding:9px 4px;cursor:pointer;white-space:nowrap}
+.projtabs .tabcfg:hover{color:#cfe3ff}
+/* ---- 工作流状态条: 输入 -> 执行 -> 结果 ---- */
+.flow{display:flex;align-items:stretch;gap:0;margin-bottom:14px;border:1px solid var(--line);
+  border-radius:9px;background:var(--panel);overflow:hidden;font-size:12px}
+.flow .step{flex:1;padding:9px 12px;display:flex;flex-direction:column;gap:2px;cursor:pointer;min-width:0}
+.flow .step:hover{background:var(--panel2)}
+.flow .step+.step{border-left:1px dashed var(--line)}
+.flow .step b{font-size:10.5px;color:var(--dim);font-weight:400;letter-spacing:.5px}
+.flow .step span{color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.flow .step i{font-style:normal;color:var(--dim);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.flow .step.todo span{color:var(--amber)}
+.flow .step .go{color:#6cb0ff;font-size:11px;font-style:normal}
+.flow .sep{display:flex;align-items:center;color:var(--dim);font-size:11px;padding:0 2px}
+/* ---- 使用说明弹窗 ---- */
+.hflow{display:flex;align-items:center;gap:8px;margin:6px 0 16px}
+.hstep{flex:1;border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:#0d1621}
+.hstep b{display:block;font-size:12.5px;color:#cfe3ff;font-weight:500}
+.hstep span{display:block;font-size:11.5px;color:var(--muted);margin-top:2px}
+.hstep i{display:block;font-size:11px;color:var(--dim);font-style:normal;margin-top:2px}
+.harrow{color:var(--dim);font-size:14px}
+.htitle{font-size:12px;font-weight:500;color:var(--muted);margin:16px 0 8px;letter-spacing:.5px}
+.hrow{display:flex;gap:10px;padding:7px 0;border-bottom:1px dashed var(--line);font-size:12px;line-height:1.7}
+.hrow b{flex:0 0 132px;color:var(--text);font-weight:500}
+.hrow span{flex:0 0 260px;color:var(--muted)}
+.hrow i{flex:1;color:var(--dim);font-style:normal}
+/* ---- 收集预检弹窗 ---- */
+.planbox{margin-bottom:12px;padding:10px 13px;border:1px solid var(--line);border-radius:8px;background:#0d1621}
+.planbox h4{font-size:12px;font-weight:500;color:var(--muted);margin-bottom:7px}
+.planbox .line{font-size:12px;color:var(--text);line-height:1.9;word-break:break-all}
+.planbox .line em{font-style:normal;color:var(--dim)}
+.planstage{display:flex;flex-wrap:wrap;gap:6px;margin-top:2px}
+.planstage .ps{font-size:11.5px;padding:3px 9px;border-radius:12px;border:1px solid var(--line);color:var(--dim)}
+.planstage .ps.on{border-color:#2f5f9e;background:#132536;color:#cfe3ff}
+.planstage .ps.warn{border-color:#5a4416;background:#241d10;color:#e0b341}
+.planwarn{margin-top:8px;font-size:11.5px;color:var(--amber);line-height:1.8}
+.planwarn div:before{content:"! ";color:var(--amber)}
+.planbig{display:flex;gap:22px;margin-top:2px}
+.planbig div{text-align:left}
+.planbig b{display:block;font-size:19px;font-weight:500;color:#cfe3ff;line-height:1.3}
+.planbig span{font-size:11px;color:var(--dim)}
 /* ---- 页内标签(手动查询 / 定时监测) ---- */
-.icptabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:16px}
-.icptabs button{background:none;border:none;border-bottom:2px solid transparent;color:var(--muted);
+.icptabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:16px}.icptabs button{background:none;border:none;border-bottom:2px solid transparent;color:var(--muted);
   padding:8px 14px;font-size:13px;cursor:pointer;border-radius:0}
 .icptabs button:hover{color:var(--text)}
 .icptabs button.on{color:#cfe3ff;border-bottom-color:var(--blue);background:#16283f;border-radius:6px 6px 0 0}
@@ -1510,9 +1765,10 @@ label{display:block;font-size:11.5px;color:var(--dim);margin-bottom:4px}
       </div>
       <div class="acts">
         <button onclick="refresh()">刷新</button>
-        <button class="primary proj-only" onclick="openQuick()">快速收集</button>
-        <button class="proj-only" onclick="openImport()">导入资产</button>
-        <button id="scanBtn" class="proj-only" onclick="startScan()">一键收集</button>
+        <button class="proj-only" onclick="openHelp()" title="这个平台怎么用">? 使用说明</button>
+        <button class="proj-only" onclick="openImport()">＋ 添加目标</button>
+        <button class="proj-only" onclick="openForm(S.pid)" title="目标 / 端口 / 阶段 / 自动监测">⚙ 项目配置</button>
+        <button id="scanBtn" class="primary proj-only" onclick="openScanPlan()">开始收集</button>
         <span id="userBox" style="display:flex;align-items:center;gap:6px;margin-left:6px;padding-left:12px;border-left:1px solid var(--line)">
           <span id="userName" style="font-size:12px;color:var(--muted)"></span>
           <button onclick="doLogout()" style="padding:4px 9px;font-size:11.5px">退出</button>
@@ -1533,7 +1789,7 @@ label{display:block;font-size:11.5px;color:var(--dim);margin-bottom:4px}
 <script>
 const S = { pid: +(localStorage.getItem('am_pid')||0), view: 'overview',
             q:'', source:'', status:'alive', atype:'', category:'',
-            origin:'', ownership:'', projects: [], timer: null,
+            origin:'', ownership:'', projects: [], timer: null, dnsQ:'',
             icp: { kind:'company', qtype:'web', id:'', rows:[], running:false, tab:'query',
                    sched: [], schedEdit:'' } };
 const OWN = {confirmed:'已确认', pending:'待确认', excluded:'已排除'};
@@ -1604,10 +1860,10 @@ function renderSide(){
 }
 /* ---------- 视图分类 ---------- */
 // 项目级视图:必须挂在某个项目下, 在顶部项目标签栏里切换
-const PROJECT_VIEWS = ['ledger','tasks','seeds','icp'];
-const VIEW_LABEL = {ledger:'资产台账', tasks:'收集任务', seeds:'基础资产', icp:'备案查询'};
-const VIEW_ICON  = {ledger:'◈', tasks:'⟳', seeds:'◉', icp:'▣'};
-const PROJ_TABS  = [['ledger','资产台账'],['tasks','收集任务'],['seeds','基础资产'],['icp','备案查询']];
+const PROJECT_VIEWS = ['ledger','dns','tasks','seeds','icp'];
+const VIEW_LABEL = {ledger:'资产台账', dns:'解析记录', tasks:'收集任务', seeds:'基础资产', icp:'备案查询'};
+const VIEW_ICON  = {ledger:'◈', dns:'◎', tasks:'⟳', seeds:'◉', icp:'▣'};
+const PROJ_TABS  = [['ledger','资产台账'],['dns','解析记录'],['tasks','收集任务'],['seeds','基础资产'],['icp','备案查询']];
 
 function selectProject(id){
   S.pid = id; localStorage.setItem('am_pid', id);
@@ -1636,7 +1892,8 @@ function renderProjTabs(){
   show(el);
   el.innerHTML = `<span class="pj-name">${p?'▸ '+esc(p.name):'▸ 项目'}</span>`
     + PROJ_TABS.map(([v,label])=>`<button class="${v===S.view?'on':''}"
-        onclick="switchProjView('${v}')">${VIEW_ICON[v]} ${label}</button>`).join('');
+        onclick="switchProjView('${v}')">${VIEW_ICON[v]} ${label}</button>`).join('')
+    + `<button class="tabcfg" onclick="openForm(${S.pid})" title="改目标 / 端口 / 收集阶段 / 自动监测">⚙ 项目配置</button>`;
 }
 
 /* ---------- 顶部信息 ---------- */
@@ -1650,7 +1907,7 @@ function renderTop(){
   document.getElementById('curName').textContent = title;
   document.getElementById('curSub').textContent =
     inProject ? (VIEW_LABEL[S.view]||'')
-    : S.view==='settings' ? '账号、 keys 与项目参数'
+    : S.view==='settings' ? '全局账号、密钥与用户管理'
     : '全部项目 · 资产测绘总览';
   // 项目类操作按钮只在项目视图显示
   document.querySelectorAll('.acts .proj-only').forEach(b=>{
@@ -1658,7 +1915,7 @@ function renderTop(){
   });
   const btn = document.getElementById('scanBtn');
   btn.innerHTML = p && p.queued ? '<span class="spin"></span>排队中'
-    : (p && p.running ? '<span class="spin"></span>收集中' : '一键收集');
+    : (p && p.running ? '<span class="spin"></span>收集中' : '开始收集');
   btn.disabled = !p || p.running;
 }
 
@@ -1761,10 +2018,28 @@ function viewOverview(){
     sub:sum('sub'), ip:sum('ip'), alive:sum('alive'),
     unverified:sum('unverified'), offline:sum('offline'), new:sum('new'),
     web:sum('web'), database:sum('database'), storage:sum('storage')}, '');
-  let html = `<div class="cards">`;
-  if(!S.projects.length) html += `<div class="empty">还没有项目，点右下侧「＋」或右上「设置」新建</div>`;
+  let html = `<div class="obar">
+    <button class="primary" onclick="openForm()">＋ 新建项目</button>
+    <button onclick="openQuick()" title="手上已经有一批目标，直接扫一轮，自动建项目">⚡ 快速收集</button>
+    <button onclick="openHelp()">? 平台怎么用</button>
+    <span class="ohint">一个项目 = 一家单位 / 一个目标范围。建好后在项目里：<b>加目标 → 开始收集 → 看台账</b>。</span>
+  </div>`;
+  html += `<div class="cards">`;
+  if(!S.projects.length) html += `<div class="empty">还没有项目。点上面「＋ 新建项目」，或者用「快速收集」直接丢一批目标进去。</div>`;
   for(const p of S.projects){
     const lr = p.last_run;
+    const s = p.stats || {};
+    const seeds = p.seeds || 0;
+    // 下一步提示: 新手最容易卡在"建完项目不知道干嘛"
+    let next;
+    if(!seeds && !s.all && !p.runs_count)
+      next = `<div class="pnext todo">下一步：先加目标（域名 / IP / 公司名）→ <a onclick="S.pid=${p.id};openImport()">添加目标</a></div>`;
+    else if(!p.runs_count)
+      next = `<div class="pnext todo">已有 ${seeds} 条基础资产，还没跑过 → <a onclick="S.pid=${p.id};openScanPlan()">开始收集</a></div>`;
+    else if(lr && lr.status==='error')
+      next = `<div class="pnext warn">上一轮失败：${esc((lr.summary||'').slice(0,60))}</div>`;
+    else
+      next = `<div class="pnext">${s.alive||0} 条存活 · ${seeds} 条基础资产 · ${p.interval_hours?('每 '+p.interval_hours+' 小时自动跑'):'手动收集'}</div>`;
     html += `<div class="pcard">
       <h3>${esc(p.name)} ${p.running?'<span class="spin"></span>':''}</h3>
       <div class="meta">${esc(p.company||'未填公司')} ${p.icp_number?'· '+esc(p.icp_number):''}</div>
@@ -1774,10 +2049,11 @@ function viewOverview(){
         <div><b style="color:var(--dim)">${p.stats.offline||0}</b>下线</div>
         <div><b>${p.runs_count}</b>任务</div>
       </div>
-      <div class="meta">最近收集: ${lr?esc(lr.started_at)+' · '+lr.total_assets+' 条':'尚未收集'}</div>
+      <div class="meta">最近收集: ${lr?esc((lr.started_at||'').slice(0,16))+' · '+lr.total_assets+' 条':'尚未收集'}</div>
+      ${next}
       <div class="acts" style="margin-top:12px">
         <button onclick="selectProject(${p.id})">查看台账</button>
-        <button class="primary" ${p.running?'disabled':''} onclick="scanProject(${p.id})">${p.queued?'排队中':(p.running?'收集中':'一键收集')}</button>
+        <button class="primary" ${p.running?'disabled':''} onclick="S.pid=${p.id};openScanPlan()">${p.queued?'排队中':(p.running?'收集中':'开始收集')}</button>
         <button onclick="openForm(${p.id})">配置</button>
       </div></div>`;
   }
@@ -1786,6 +2062,36 @@ function viewOverview(){
 }
 
 /* ---------- 视图: 资产台账 ---------- */
+/* 工作流状态条: 把「输入 -> 执行 -> 结果」摆在一行, 一眼看清卡在哪一步 */
+function flowBar(lSt, sSt, dSt){
+  const p = cur() || {};
+  const lr = p.last_run || null;
+  const runTxt = lr ? `${(lr.started_at||'').slice(5,16)} · ${lr.status==='done'?'完成'
+    : lr.status==='error'?'失败':lr.status==='stopped'?'已停止':'进行中'} ${lr.total_assets||0} 条`
+    : '从未收集';
+  const dnsTxt = (dSt.records||0) ? `${dSt.records} 条记录 · ${dSt.domains||0} 个域名` : '还没有解析记录';
+  return `<div class="flow">
+    <div class="step ${(sSt.all||0)?'':'todo'}" onclick="switchProjView('seeds')" title="基础资产 = 分析起点，从备案 / FOFA / 手工导入来">
+      <b>① 输入 · 基础资产</b>
+      <span>${sSt.all||0} 条 <i style="display:inline">域名 ${sSt.domain||0} · IP ${sSt.ip||0}</i></span>
+      <i>${(sSt.all||0)?'扫描的分析起点':'还没有目标 — 点这里添加'}</i></div>
+    <div class="sep">›</div>
+    <div class="step ${lr?'':'todo'}" onclick="openScanPlan()" title="按项目配置 + 种子池跑一轮，跑之前会先给你看预检">
+      <b>② 执行 · 收集任务</b>
+      <span>${runTxt}</span>
+      <i>${lr?'再跑一轮':'点这里开始第一次收集'}</i></div>
+    <div class="sep">›</div>
+    <div class="step" onclick="switchProjView('ledger')" title="本地探测确认过的资产；第三方数据未探活的是「待验证」">
+      <b>③ 结果 · 资产台账</b>
+      <span>${lSt.all||0} 条 <i style="display:inline">存活 ${lSt.alive||0} · 待验证 ${lSt.unverified||0}</i></span>
+      <i>探测出来的资产都进这张表</i></div>
+    <div class="sep">›</div>
+    <div class="step ${(dSt.records||0)?'':'todo'}" onclick="switchProjView('dns')" title="域名的 A / CNAME / MX 等记录，和上一轮比增减">
+      <b>④ 旁证 · 解析记录</b>
+      <span>${dnsTxt}</span>
+      <i>域名指向变了没有</i></div>
+  </div>`;
+}
 /* 状态三态: 存活(已验证) / 待验证(仅第三方或手工新增) / 下线(曾存活现消失) */
 function statusCell(r){
   const st = r.status || 'alive';
@@ -1799,21 +2105,31 @@ async function loadLedger(){
   if(!S.pid){ document.getElementById('content').innerHTML = '<div class="empty">请先在左侧选择一个项目</div>'; return; }
   const p = new URLSearchParams({q:S.q, source:S.source, status:S.status,
     atype:S.atype, category:S.category, origin:S.origin, ownership:S.ownership});
-  const d = await api(`/api/ledger/${S.pid}?` + p.toString());
+  // 台账 + 种子池 + 解析记录一起来: 顶部流程条要显示「输入 -> 执行 -> 结果」三段
+  const [d, seed, dns] = await Promise.all([
+    api(`/api/ledger/${S.pid}?` + p.toString()),
+    api(`/api/seeds/${S.pid}`).catch(()=>({stats:{}})),
+    api(`/api/dns/${S.pid}`).catch(()=>({stats:{}})),
+  ]);
   renderChips(d.stats);   // 高亮由 renderChips 内部按 S 的当前选择判断
   renderFilters(d.sources);
   S.ledgerRows = d.rows;   // 供「编辑」弹窗按 id 取当前行
+  const flow = flowBar(d.stats, seed.stats||{}, dns.stats||{});
   if(!d.rows.length){
-    document.getElementById('content').innerHTML = `<div class="panel"><div class="empty">
-      暂无资产。可以点右上「一键收集」开始测绘，也可以手工添加。<br><br>
-      <button class="primary" onclick="openAssetForm(0)">＋ 添加资产</button></div></div>`;
+    document.getElementById('content').innerHTML = flow + `<div class="panel"><div class="empty">
+      ${S.q||S.category||S.source?'当前筛选下没有资产，换个条件试试。':'还没有资产。这个平台就三步：'}<br><br>
+      ${S.q||S.category||S.source?'':'① 在「基础资产」加目标（域名 / IP / 公司名）<br>② 点右上「开始收集」，先看预检再跑<br>③ 探测结果自动进这张台账<br><br>'}
+      <button class="primary" onclick="openImport()">＋ 添加目标</button>
+      <button onclick="openScanPlan()">开始收集</button></div></div>`;
     return;
   }
   const rows = d.rows.map(r=>{
+    const atypeLabel = (r.atype==='端口' && /[a-zA-Z]/.test(r.asset||''))
+      ? '域名端口' : (r.atype||'域名');
     const catCell = (r.category
       ? `<span class="cat cat-${r.category}">${CAT[r.category]||r.category}</span>`
       : `<span class="cat cat-other">未分类</span>`)
-      + `<span class="atype-tag ${r.atype==='端口'?'p':''}" title="资产分类">${esc(r.atype||'域名')}</span>`;
+      + `<span class="atype-tag ${r.atype==='端口'?'p':''}" title="资产分类">${esc(atypeLabel)}</span>`;
     const tech = (r.tech||'').split(',').filter(Boolean)
       .map(t=>`<span class="tech">${esc(t)}</span>`).join('');
     const acts = [];
@@ -1821,8 +2137,7 @@ async function loadLedger(){
     acts.push(`<button class="mini danger" onclick="delRow(${r.id})">删除</button>`);
     return `<tr>
     <td>${catCell}</td>
-    <td class="td-asset" title="${esc(r.asset)}">${esc(r.asset)}</td>
-    <td class="mono">${esc(r.domain||'-')}</td>
+    <td class="td-asset" title="${esc(r.asset)}">${esc(r.asset)}${r.domain&&r.domain!==r.asset?`<i class="sub2" title="归属域名">▸ ${esc(r.domain)}</i>`:''}</td>
     <td class="td-title">${esc(r.title||'-')}${r.url?`<i title="${esc(r.url)}">${esc(r.url)}</i>`:''}</td>
     <td>${tech||'-'}</td>
     <td class="mono">${esc(r.ip||'-')}${r.port?':'+r.port:''}</td>
@@ -1831,14 +2146,14 @@ async function loadLedger(){
     <td class="mono" title="首次发现 ${esc(r.first_seen||'-')}${r.offline_at?' / 下线于 '+esc(r.offline_at):''}">${esc((r.last_seen||'').slice(5,16)||'-')}</td>
     <td><div style="display:flex;gap:3px;align-items:center;white-space:nowrap">${acts.join('')}</div></td>
   </tr>`;}).join('');
-  document.getElementById('content').innerHTML = `<div class="panel">
+  document.getElementById('content').innerHTML = flow + `<div class="panel">
     <div class="phead"><span>资产台账 · 共 ${d.total} 条${d.total>d.rows.length?'（显示前 '+d.rows.length+' 条）':''}</span>
       <span style="display:flex;gap:8px;align-items:center">
         <button onclick="startRecheck()" title="对现有资产重新做一次 TCP 探活 / DNS 解析，只更新存活状态">⟳ 重新探测存活</button>
         <button class="primary" onclick="openAssetForm(0)">＋ 添加资产</button></span></div>
     <div style="max-height:calc(100vh - 260px);overflow:auto">
     <table class="tbl-ledger"><thead><tr>
-      <th>服务 / 资产分类</th><th>资产</th><th>归属域名</th><th>标题 / 地址</th><th>指纹</th>
+      <th>服务 / 资产分类</th><th>资产（含归属域名）</th><th>标题 / 地址</th><th>指纹</th>
       <th>IP:端口</th><th>服务 / 版本</th><th>状态</th><th>最近更新</th><th>操作</th>
     </tr></thead><tbody>${rows}</tbody></table></div></div>`;
 }
@@ -1856,7 +2171,7 @@ async function loadSeeds(){
     `<span class="tag" style="display:inline-block;padding:3px 9px;margin:0 6px 6px 0;border:1px solid var(--line);border-radius:12px;font-size:11.5px;color:var(--muted)">${esc(k)} <b style="color:var(--fg)">${bySrc[k]}</b></span>`).join('');
   let body = '';
   if(!rows.length){
-    body = '<tr><td colspan="5" class="empty">种子池为空 · 点右上「导入资产」粘贴备案响应包或域名/IP</td></tr>';
+    body = '<tr><td colspan="5" class="empty">种子池为空 · 点右上「＋ 添加目标」粘贴备案响应包或域名/IP</td></tr>';
   } else {
     body = rows.map(r=>`<tr>
       <td><span class="type ${r.atype==='ip'?'port':''}">${r.atype==='ip'?'IP':'域名'}</span></td>
@@ -1868,13 +2183,13 @@ async function loadSeeds(){
   }
   document.getElementById('content').innerHTML = `<div class="panel">
     <div class="phead"><span>基础资产 · 种子池 ${st.all!=null?`（共 ${st.all} 条 · 域名 ${st.domain||0} · IP ${st.ip||0}）`:''}</span>
-      <span><button onclick="openImport()">导入资产</button> <button class="danger" onclick="clearSeedsFromPage()">清空种子池</button></span></div>
-    <div style="padding:0 14px 12px"><div class="hint">这里是从备案 / FOFA / 手工导入捞回来的<b>基础资产</b>，只作为分析起点：一键收集时拿域名查子域、拿 IP 扫端口。<b>扫描真正发现的结果在「资产台账」</b>，两者分开存放。</div>
+      <span><button class="primary" onclick="openImport()">＋ 添加目标</button> <button class="danger" onclick="clearSeedsFromPage()">清空种子池</button></span></div>
+    <div style="padding:0 14px 12px"><div class="hint">这里是从备案 / FOFA / 手工导入捞回来的<b>基础资产</b>，只作为分析起点。点「开始收集」后按类型分流：<b>域名</b> → 查子域名 + 探这个域名自己的端口；<b>IP</b> → 探这个 IP 的端口。<b>域名解析出来的 IP 不会再单独拿去扫端口</b>（那些往往是 CDN/负载均衡，扫了不准）。<b>扫描真正发现的结果在「资产台账」</b>，两者分开存放。</div>
       ${srcChips?`<div style="margin-top:8px">${srcChips}</div>`:''}</div>
     <div style="max-height:calc(100vh - 320px);overflow:auto">
-    <table class="tbl-ledger"><thead><tr>
-      <th style="width:9%">类型</th><th>资产</th><th style="width:15%">来源</th>
-      <th style="width:22%">标题</th><th style="width:16%">首次录入</th>
+    <table class="tbl-plain"><thead><tr>
+      <th style="width:7%">类型</th><th>资产</th><th style="width:11%">来源</th>
+      <th style="width:32%">标题</th><th style="width:14%">首次录入</th>
     </tr></thead><tbody>${body}</tbody></table></div></div>`;
 }
 async function clearSeedsFromPage(){
@@ -1882,6 +2197,61 @@ async function clearSeedsFromPage(){
   const r = await post(`/api/seeds/${S.pid}/clear`, {});
   alert(`已清空 ${r.cleared} 条种子`);
   loadSeeds();
+}
+
+/* ---------- 视图: 解析记录 ---------- */
+async function loadDns(){
+  if(!S.pid){ document.getElementById('content').innerHTML='<div class="empty">请先在左侧选择一个项目</div>'; return; }
+  hidden(document.getElementById('filters'));
+  hidden(document.getElementById('chips'));
+  const q = (S.dnsQ||'').trim();
+  const d = await api(`/api/dns/${S.pid}${q?'?q='+encodeURIComponent(q):''}`);
+  const st = d.stats||{}, rows = d.rows||[];
+  const badge = s => s==='new' ? '<span style="color:var(--blue)">新增</span>'
+    : s==='changed' ? '<span style="color:var(--amber)">值变化</span>'
+    : s==='gone' ? '<span style="color:var(--muted)">已消失</span>'
+    : '<span style="color:var(--dim)">—</span>';
+  const tname = t => `<span class="type">${esc(t)}</span>`;
+  let body;
+  if(!rows.length){
+    body = `<tr><td colspan="6" class="empty">暂无解析记录。<br><br>
+      解析记录在「开始收集」的<b>「解析记录」阶段</b>采集（A / AAAA / CNAME / MX / NS / TXT），
+      项目开了自动监测后每轮都会存一份快照，这里就能看到与上一轮相比的增减。</td></tr>`;
+  } else {
+    body = rows.map(r=>`<tr>
+      <td>${badge(r.status)}</td>
+      <td class="td-asset mono" title="${esc(r.domain)}">${esc(r.domain)}</td>
+      <td>${tname(r.rtype)}</td>
+      <td class="mono" style="word-break:break-all">${esc(r.value)}</td>
+      <td class="mono">${r.ttl||'-'}</td>
+      <td class="mono" style="word-break:break-all;color:var(--muted)">${esc(r.prev_value||'')}</td>
+    </tr>`).join('');
+  }
+  const runInfo = d.run_id
+    ? `本轮 <b class="mono">${esc(d.run_id)}</b>${d.running?' <span style="color:var(--amber)">（采集中，端口扫描还没跑完）</span>':''}${d.prev_run_id?` · 对比上一轮 <span class="mono">${esc(d.prev_run_id)}</span>`:' · <span style="color:var(--amber)">暂无上一轮可比</span>'}`
+    : '还没有跑过扫描';
+  document.getElementById('content').innerHTML = `<div class="panel">
+    <div class="phead"><span>解析记录 · 共 ${st.all||0} 条 · ${st.domains||0} 个域名</span>
+      <span style="display:flex;gap:8px;align-items:center">
+        <input id="dnsQ" placeholder="搜域名或记录值" value="${esc(q)}"
+          onkeydown="if(event.key==='Enter'){S.dnsQ=this.value;loadDns();}"
+          style="width:190px;background:var(--bg);border:1px solid var(--line);color:var(--text);border-radius:6px;padding:5px 9px;font-size:12px">
+        <button onclick="S.dnsQ=document.getElementById('dnsQ').value;loadDns()">搜索</button>
+      </span></div>
+    <div style="padding:0 14px 10px">
+      <div class="hint">${runInfo}</div>
+      <div style="margin-top:8px;display:flex;gap:14px;font-size:12px;color:var(--muted)">
+        <span>新增 <b style="color:var(--blue)">${st.new||0}</b></span>
+        <span>值变化 <b style="color:var(--amber)">${st.changed||0}</b></span>
+        <span>已消失 <b style="color:var(--muted)">${st.gone||0}</b></span>
+        <span>记录数 <b style="color:var(--text)">${st.records||0}</b></span>
+      </div>
+    </div>
+    <div style="max-height:calc(100vh - 330px);overflow:auto">
+    <table class="tbl-plain"><thead><tr>
+      <th style="width:8%">状态</th><th>域名</th><th style="width:9%">类型</th>
+      <th>记录值</th><th style="width:8%">TTL</th><th style="width:22%">上一轮</th>
+    </tr></thead><tbody>${body}</tbody></table></div></div>`;
 }
 
 /* ---------- 视图: 收集任务 ---------- */
@@ -1916,7 +2286,9 @@ async function viewTasks(){
   document.getElementById('content').innerHTML = `
     <div class="panel" style="margin-bottom:14px">
       <div class="phead"><span>收集任务 · 共 ${runs.length} 个</span>
-        <button class="primary" onclick="startScan()">立即收集</button></div>
+        <button class="primary" onclick="openScanPlan()">开始收集</button></div>
+      <div class="hint" style="padding:0 14px 10px">每点一次「开始收集」= 一条任务记录。任务只记录这轮跑了什么、扫到多少；
+        <b>资产本身存在台账里、跨轮累计</b>，所以删任务不会删资产。</div>
       <table><thead><tr><th>任务</th><th>开始</th><th>结束</th><th>资产数</th><th>状态</th><th>摘要</th><th>操作</th></tr></thead>
       <tbody>${tr}</tbody></table>
     </div>
@@ -2342,34 +2714,12 @@ async function viewSettings(){
     <div class="hint">改密码/停用/删除点用户行里的按钮。关闭认证后任何人无需登录可访问全部功能，仅调试时用。</div>
   </div>` : ''}
   <div class="panel" style="padding:18px">
-    <h2 style="font-size:14px;font-weight:500;margin-bottom:14px">项目配置 ${p.name?'· '+esc(p.name):''}</h2>
-    ${p.id ? `<div class="grid2">
-      <div><label>公司名（ICP 反查用）</label><input id="p_company" value="${esc(p.company)}"></div>
-      <div><label>备案号（建议填，icp= 精确查询用）</label><input id="p_icp" value="${esc(p.icp_number)}"></div>
-      <div style="grid-column:1/-1"><label>目标清单（混合：IP / IP:端口 / 域名 / C 段 / 公司名，每行一个）</label>
-        <textarea id="p_targets" style="height:68px">${esc(p.targets||'')}</textarea></div>
-      <div><label>主域名（逗号分隔）</label><input id="p_domains" value="${esc(p.domains)}"></div>
-      <div><label>C 段（逗号分隔）</label><input id="p_cidrs" value="${esc(p.cidrs)}"></div>
-      <div style="grid-column:1/-1"><label>端口范围（预设 + 额外指定，取并集）</label>
-        <div style="display:flex;gap:8px">
-          <select id="p_ppreset" style="flex:0 0 42%">${portPresetOpts(psp.preset)}</select>
-          <input id="p_ports" style="flex:1" value="${esc(psp.extra)}" placeholder="额外指定端口，如 8080,9000-9100（可空）">
-        </div></div>
-      <div><label>并发数</label><input id="p_conc" value="${p.concurrency}"></div>
-      <div><label>连接超时（秒）</label><input id="p_to" value="${p.timeout}"></div>
-      <div><label>自动监测间隔（小时，0=手动）</label><input id="p_iv" value="${p.interval_hours}"></div>
-      <div style="grid-column:1/-1"><label>群通知 Webhook（可选，留空就不推送）</label>
-        <div style="display:flex;gap:8px">
-          <input id="p_ding" style="flex:1" placeholder="钉钉机器人 Webhook" value="${esc(p.dingtalk_webhook)}">
-          <input id="p_wecom" style="flex:1" placeholder="企业微信机器人 Webhook" value="${esc(p.wecom_webhook)}">
-        </div>
-        <div class="hint">每轮扫描结束后，自动把和上一轮的资产差异（新增 / 减少）发到对应群。第一次扫没有对比基线，不会推送；地址别外泄，谁拿到都能往你群里发消息。</div>
-      </div>
-      <div style="grid-column:1/-1;margin-top:4px"><label>收集阶段（关掉的阶段本轮直接跳过）</label>
-        <div class="stagegrid">${stageBoxes('p', parseStagesRaw(p.stages))}</div></div>
-    </div>
-    <div class="mfoot"><button class="primary" onclick="saveProjectCfg()">保存项目配置</button></div>`
-    : '<div class="empty">先在左侧选择或创建项目</div>'}
+    <h2 style="font-size:14px;font-weight:500;margin-bottom:10px">项目配置</h2>
+    <div class="hint" style="line-height:1.9">项目自己的东西——目标清单、端口、收集阶段、自动监测间隔、群通知——
+      都在<b>项目内</b>改：进入项目后点标签栏右侧的 <b>⚙ 项目配置</b>，或者右上角同名按钮。<br>
+      放在项目里是为了不串：每个项目一套目标和端口，改一个不影响别的。</div>
+    ${p.id?`<div class="mfoot" style="justify-content:flex-start">
+      <button class="primary" onclick="openForm(${p.id})">打开「${esc(p.name)}」的项目配置</button></div>`:''}
   </div>`;
   if(ME.is_admin) loadUsers();
   const ao = document.getElementById('authOff');
@@ -2385,7 +2735,7 @@ async function loadUsers(){
   const d = await api('/api/users');
   const box = document.getElementById('userList');
   if(!box) return;
-  box.innerHTML = `<table class="tbl-ledger" style="font-size:12px"><thead><tr>
+  box.innerHTML = `<table class="tbl-plain" style="font-size:12px"><thead><tr>
     <th>用户名</th><th>角色</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead><tbody>
     ${d.rows.map(u=>`<tr>
       <td>${esc(u.username)}</td>
@@ -2439,6 +2789,7 @@ async function refresh(){
   if(S.view==='icp') return;   // 备案页内容由 viewIcp / icpPoll 自己管, 别覆盖(否则会被刷成设置页)
   if(S.view==='overview') viewOverview();
   else if(S.view==='seeds') loadSeeds();
+  else if(S.view==='dns') loadDns();
   else if(S.view==='ledger') loadLedger();
   else if(S.view==='tasks') viewTasks();
   else viewSettings();
@@ -2449,6 +2800,119 @@ async function scanProject(id){
   S.pid = id; renderTop(); setTimeout(refresh, 1500);
 }
 async function startScan(){ if(S.pid) scanProject(S.pid); }
+
+/* ---------- 弹窗: 使用说明 ---------- */
+function openHelp(){
+  const box = (k, t, d) => `<div class="hrow"><b>${k}</b><span>${t}</span><i>${d}</i></div>`;
+  document.getElementById('modals').innerHTML = `<div class="mask" onclick="if(event.target===this)closeModal()">
+    <div class="modal" style="width:760px;max-height:86vh;overflow:auto">
+    <h2>这个平台怎么用</h2>
+    <div class="hflow">
+      <div class="hstep"><b>① 加目标</b><span>基础资产</span><i>域名 / IP / 公司名</i></div>
+      <div class="harrow">→</div>
+      <div class="hstep"><b>② 开始收集</b><span>收集任务</span><i>先看预检，再跑</i></div>
+      <div class="harrow">→</div>
+      <div class="hstep"><b>③ 看结果</b><span>资产台账 / 解析记录</span><i>跨轮累计 + 增减</i></div>
+    </div>
+    <h3 class="htitle">四个概念，别混</h3>
+    ${box('基础资产（种子池）', '你要查的<b>清单</b>，不是资产。', '来自 ICP 备案、FOFA、手工粘贴。只是分析起点，本身不计入资产数。')}
+    ${box('收集任务', '每点一次「开始收集」= 一条任务记录。', '记录这轮跑了多久、扫到多少、和上一轮比增删了什么。删任务不会删资产。')}
+    ${box('资产台账', '<b>探测结果</b>，跨轮累计。', '本地端口/Web 探测确认过的才算「存活」；FOFA、备案带回来没探活的记「待验证」；曾经有现在没了标「下线」。')}
+    ${box('解析记录', '域名的 DNS 记录（A / CNAME / MX…），和上一轮比增减。', '它证明域名指向哪，不是资产清单；一台 IP 上可能挂很多域名。')}
+    <h3 class="htitle">几条规则</h3>
+    <div class="hint" style="line-height:2">
+      · <b>域名</b> → 查子域名 + 用域名本身探端口；<b>IP</b> → 直接探端口。域名和 IP <b>共用同一套端口配置</b>。<br>
+      · <b>不拿域名解析出的 IP 去扫端口</b>：那多半是 CDN / 负载均衡节点，扫出来不是客户自己的服务，反而不准。<br>
+      · 某个 IP 几乎每个端口都"开放" → 判定为防火墙回包设备，整台丢弃，免得几千条假资产。<br>
+      · 一个目标开放端口超过 30 个且占九成，也会被当成回包设备。
+    </div>
+    <h3 class="htitle">从哪开始</h3>
+    <div class="hint" style="line-height:2">
+      不清楚要查谁 → 「备案查询」按公司名查，结果可一键导入种子池。<br>
+      已经有目标清单 → 「＋ 添加目标」粘进去，或「⚡ 快速收集」直接扫。<br>
+      想每天自动跑 → 「⚙ 项目配置」里把自动监测间隔填上（小时）。
+    </div>
+    <div class="mfoot"><button onclick="closeModal()">知道了</button>
+      <button class="primary" onclick="closeModal();openImport()">去加目标</button></div>
+    </div></div>`;
+}
+
+/* ---------- 弹窗: 收集预检(点「开始收集」先看这一轮扫什么) ---------- */
+function _shortList(arr, n){
+  const a = arr||[];
+  return esc(a.slice(0, n).join(', ') + (a.length>n ? ' … 等 '+a.length+' 个' : ''));
+}
+async function openScanPlan(){
+  if(!S.pid) return alert('请先在左侧选择一个项目');
+  let d;
+  try{ d = await api(`/api/projects/${S.pid}/plan`); }
+  catch(e){ return alert('预检失败：'+e); }
+  const t = d.targets||{}, es = d.estimate||{}, stg = d.stages||[], pc = d.ports||{};
+  const sp = splitPortSpec(pc.spec||'top1000');
+  const ps = stg.map(function(x){
+    const skip = /跳过/.test(x.note||'');
+    const cls = !x.on ? '' : (skip ? 'warn' : 'on');
+    const icon = !x.on ? '—' : (skip ? '!' : '✓');
+    const th = x.desc + (x.note ? ' — ' + x.note : (x.on ? '' : ' — 本轮未勾选'));
+    return `<span class="ps ${cls}" title="${esc(th)}">${icon} ${esc(x.label)}${x.note?' · '+esc(x.note):''}</span>`;
+  }).join('');
+  const warn = (d.warnings||[]).map(function(w){ return `<div>${esc(w)}</div>`; }).join('');
+  const lr = d.last_run;
+  const lastTxt = lr ? `上次 ${esc((lr.started_at||'').slice(5,16))} ${lr.status==='done'?'完成':(lr.status==='error'?'失败':'已停止')} · ${lr.total||0} 条`
+                     : '还没跑过';
+  document.getElementById('modals').innerHTML = `<div class="mask" onclick="if(event.target===this)closeModal()">
+    <div class="modal" style="width:720px"><h2>开始收集 · ${esc(d.project.name||'')}</h2>
+    <div class="planbox">
+      <h4>① 这一轮要扫的目标（项目配置 + 基础资产，合并去重后）</h4>
+      <div class="line">域名 <b>${t.domains.length}</b> 个 <em>${t.domains.length?_shortList(t.domains,6):'—'}</em></div>
+      <div class="line">IP <b>${t.ips.length}</b> 个 <em>${t.ips.length?_shortList(t.ips,8):'—'}</em></div>
+      <div class="line">C 段 <b>${t.cidrs.length}</b> 个 <em>${t.cidrs.length?_shortList(t.cidrs,4):'—'}</em></div>
+      <div class="line">公司名 <b>${t.companies.length}</b> 个 <em>${t.companies.length?_shortList(t.companies,3):'—'}</em></div>
+      <div class="line" style="font-size:11.5px;color:var(--dim)">来源：项目配置（域名 ${t.from_config.domains} · IP ${t.from_config.ips}） ｜
+        种子池 ${t.from_seeds.total} 条（域名 ${t.from_seeds.domains} · IP ${t.from_seeds.ips}${t.from_seeds.skipped?' · 跳过 '+t.from_seeds.skipped+' 条非域名':''}）
+        <a style="color:#6cb0ff;cursor:pointer" onclick="closeModal();openImport()">去添加</a></div>
+    </div>
+    <div class="planbox">
+      <h4>② 端口（IP 和域名共用这一套；域名用域名本身连，不先转 IP）</h4>
+      <div style="display:flex;gap:8px;align-items:center">
+        <select id="sp_preset" style="flex:0 0 40%">${portPresetOpts(sp.preset)}</select>
+        <input id="sp_ports" style="flex:1" value="${esc(sp.extra)}" placeholder="额外端口，如 8080,9000-9100（可空）">
+      </div>
+      <div class="line" style="margin-top:6px;font-size:11.5px;color:var(--dim)">
+        当前配置 <b class="mono" style="color:var(--muted)">${esc(pc.spec||'')}</b> · 约 ${pc.count||0} 个端口 · 这里改只对本轮生效
+      </div>
+    </div>
+    <div class="planbox">
+      <h4>③ 收集阶段（关掉的跳过，改开关去「项目配置」）</h4>
+      <div class="planstage">${ps}</div>
+      <div class="planbig">
+        <div><b>${(t.domains.length+t.ips.length).toLocaleString()}</b><span>探测目标</span></div>
+        <div><b>${(es.probes||0).toLocaleString()}</b><span>预计探测次数</span></div>
+        <div><b>${es.minutes||0}</b><span>预计分钟</span></div>
+        <div style="align-self:center"><span>${lastTxt}</span></div>
+      </div>
+      ${warn?`<div class="planwarn">${warn}</div>`:''}
+    </div>
+    <div class="mfoot"><button onclick="closeModal()">取消</button>
+      <button onclick="closeModal();openForm(${S.pid})">改项目配置</button>
+      <button class="primary" id="sp_go" onclick="doScanPlan()">${d.ready?'开始收集':'仍然开始'}</button></div>
+    </div></div>`;
+}
+async function doScanPlan(){
+  const btn = document.getElementById('sp_go');
+  const ports = joinPortSpec(document.getElementById('sp_preset').value,
+                            document.getElementById('sp_ports').value);
+  btn.disabled = true; btn.textContent = '启动中…';
+  const r = await post(`/api/projects/${S.pid}/scan`, {ports});
+  if(!r.started){
+    btn.disabled = false; btn.textContent = '开始收集';
+    return alert(r.error||'启动失败');
+  }
+  closeModal();
+  await refresh();
+  location.hash = 'tasks';
+  setTimeout(refresh, 2000);
+}
 async function setOwn(id, value){
   const r = await post(`/api/ledger/${S.pid}/${id}/ownership`, {value});
   if(!r.ok) return alert('标记失败，可能该资产已被删除');
@@ -2474,11 +2938,11 @@ function openAssetForm(id){
     <div class="grid2">
       <div style="grid-column:1/-1"><label>资产标识 *（域名 / IP:端口 / C段）</label>
         ${row ? `<input id="a_asset" value="${val('asset')}" disabled>`
-              : `<input id="a_asset" placeholder="例: identity.hebeitour.com.cn、121.29.50.21:8080、10.0.0.0/24">`}</div>
+              : `<input id="a_asset" placeholder="例: www.example.com、192.0.2.10:8080、10.0.0.0/24">`}</div>
       <div><label>服务分类</label><select id="a_cat"><option value="">未分类</option>${svcOpts}</select></div>
       <div><label>资产分类</label><select id="a_atype">${atOpts}</select></div>
       <div><label>状态（标签可随时改）</label><select id="a_status">${stOpts}</select></div>
-      <div><label>业务标题 / 备注</label><input id="a_title" value="${val('title')}" placeholder="例: 乐游冀小程序后台"></div>
+      <div><label>业务标题 / 备注</label><input id="a_title" value="${val('title')}" placeholder="例: 官网小程序后台"></div>
       <div><label>归属主域名</label><input id="a_domain" value="${val('domain')}"></div>
       <div><label>IP</label><input id="a_ip" value="${val('ip')}"></div>
       <div><label>端口</label><input id="a_port" value="${row&&row.port?row.port:''}" placeholder="留空则自动提取"></div>
@@ -2602,11 +3066,12 @@ async function saveProjectCfg(){
 
 /* ---------- 收集阶段开关 ---------- */
 const STAGES = [
-  ['portscan', '端口扫描', '本地全端口探测，不需要 FOFA'],
+  ['portscan', '端口扫描', 'IP 探 IP 端口；域名探域名自己的端口（不转成 IP）'],
   ['web', 'Web 服务识别', '抓标题/指纹/favicon'],
   ['beian', '备案反查', '公司名 → 备案号 → 资产'],
   ['fofa', 'FOFA 查询', '按域名/备案号查已收录资产'],
   ['subdomain', '子域名收集', 'crt.sh + FOFA + DNS 爆破'],
+  ['dnsrec', '解析记录', 'A/AAAA/CNAME/MX/NS/TXT'],
   ['cidr', 'C 段', '把 C 段纳入 FOFA 查询'],
   ['auto_cidr', '自动推导 C 段', '从发现的 IP 推 /24 再查'],
   ['shodan', 'Shodan 补盲', '需在设置里填 key'],
@@ -2714,7 +3179,7 @@ async function doQuick(){
       const e = r.estimate;
       const ok = confirm([
         '这次规模比较大：', '',
-        '  ' + e.ips + ' 个 IP × ' + e.ports + ' 个端口',
+        '  ' + e.ips + ' 个 IP + ' + (e.domains||0) + ' 个域名，各 × ' + e.ports + ' 个端口',
         '  = ' + e.probes.toLocaleString() + ' 次探测',
         '  预计约 ' + e.minutes + ' 分钟', '',
         '建议：改成 top1000 端口，或缩小目标范围。', '',
@@ -2750,7 +3215,7 @@ async function openForm(id){
       <div><label>项目名称 *</label><input id="f_name" value="${esc(p.name)}"></div>
       <div><label>公司名（ICP 反查用）</label><input id="f_company" value="${esc(p.company)}"></div>
       <div><label>证书组织名（cert.subject.org= 查询用）</label>
-        <input id="f_certorg" value="${esc(p.cert_org||'')}" placeholder="例：某某科技有限公司"></div>
+        <input id="f_certorg" value="${esc(p.cert_org||'')}" placeholder="例：某省文化和旅游厅"></div>
       <div><label>备案号（建议填，icp= 精确查询用）</label><input id="f_icp" value="${esc(p.icp_number)}"></div>
       <div><label>主域名（逗号分隔）</label><input id="f_domains" value="${esc(p.domains)}"></div>
       <div><label>C 段（逗号分隔）</label><input id="f_cidrs" value="${esc(p.cidrs)}"></div>
@@ -2807,13 +3272,13 @@ function openImport(){
   if(!S.projects.length) return alert('请先创建一个项目再导入');
   const opts = S.projects.map(p=>`<option value="${p.id}" ${p.id===S.pid?'selected':''}>${esc(p.name)}</option>`).join('');
   document.getElementById('modals').innerHTML = `<div class="mask" onclick="if(event.target===this)closeModal()">
-    <div class="modal"><h2>导入资产</h2>
+    <div class="modal"><h2>添加目标</h2>
     <label>导入到项目</label>
     <select id="imp_pid" style="width:100%;margin-bottom:10px" onchange="loadSeedInfo()">${opts}</select>
     <div id="seed_info" class="hint" style="margin-bottom:10px">种子池载入中…</div>
     <label>粘贴资产（两种方式都支持，自动识别）</label>
     <textarea id="imp_text" placeholder="方式一：工信部备案响应包，整段 JSON 直接粘贴（自动提取域名/IP/备案号，标记为已确认）&#10;&#10;方式二：每行一条域名 或 ip:port"></textarea>
-    <div class="hint">导入的资产<b>只进「基础资产」(种子池)</b>，不进资产台账；一键收集时自动拿域名查子域、拿 IP 扫端口，扫描发现的结果才会进台账。</div>
+    <div class="hint">导入的资产<b>只进「基础资产」(种子池)</b>，不进资产台账；开始收集时自动拿域名查子域、拿 IP 扫端口，扫描真正发现的结果才会进台账。</div>
     <div class="mfoot"><button class="danger" style="margin-right:auto" onclick="clearSeeds()">清空种子池</button>
       <button onclick="closeModal()">取消</button>
       <button class="primary" onclick="doImport()">导入</button></div></div></div>`;
@@ -2828,7 +3293,7 @@ async function loadSeedInfo(){
   if(!rows.length){ el.textContent = '种子池：空 · 导入的备案/FOFA资产会自动存入这里'; return; }
   const dom = rows.filter(r=>r.atype==='域名').length;
   const ip = rows.filter(r=>r.atype==='ip').length;
-  el.innerHTML = `种子池：<b>${rows.length}</b> 条基础资产（域名 ${dom} · IP ${ip}）· 一键收集时作为分析起点`;
+  el.innerHTML = `种子池：<b>${rows.length}</b> 条基础资产（域名 ${dom} · IP ${ip}）· 开始收集时作为分析起点`;
 }
 async function clearSeeds(){
   const pid = +document.getElementById('imp_pid').value;
@@ -2868,6 +3333,7 @@ function render(){
   clearTimeout(S.schedTimer); // 停止定时任务列表轮询
   if(S.view==='overview') viewOverview();
   else if(S.view==='seeds') loadSeeds();
+  else if(S.view==='dns') loadDns();
   else if(S.view==='ledger') loadLedger();
   else if(S.view==='tasks') viewTasks();
   else if(S.view==='icp') viewIcp();
@@ -2877,7 +3343,7 @@ function render(){
 }
 function router(){
   const v = (location.hash||'#overview').replace('#','');
-  S.view = ['overview','seeds','ledger','tasks','icp','settings'].includes(v) ? v : 'overview';
+  S.view = ['overview','seeds','ledger','dns','tasks','icp','settings'].includes(v) ? v : 'overview';
   render();
 }
 document.querySelectorAll('#nav a').forEach(a=>a.onclick=()=>{ location.hash = a.dataset.view; });
@@ -2956,6 +3422,8 @@ def main():
         store.reassign_projects("", auth.ADMIN_USER)
         log.info("已把 %d 个存量项目归给管理员 %s", len(old), auth.ADMIN_USER)
 
+    # 上一进程被重启打断的任务, 状态还挂在 running -> 调度器会一直跳过该项目
+    store.mark_stale_runs()
     threading.Thread(target=scheduler_loop, daemon=True).start()
     _print_banner(port, initial_pw)
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)

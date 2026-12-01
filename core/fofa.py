@@ -170,7 +170,7 @@ def query_by_cert_org(org_name: str, email: str, key: str) -> list[dict]:
     与 cert="xxx"(整张证书内容模糊匹配)不同, cert.subject.org= 只匹配
     subject 的组织名, 精度更高: 能捞到页面没显示备案号、但用了本单位
     OV/EV 证书的站点, 且不会把证书链里带类似字样的无关站点带回来。
-    例: cert.subject.org="某某科技有限公司"
+    例: cert.subject.org="某省文化和旅游厅"
     """
     org_name = (org_name or "").strip()
     if not org_name:

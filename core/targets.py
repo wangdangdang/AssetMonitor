@@ -27,6 +27,7 @@ DEFAULT_STAGES = {
     "beian": True,       # ICP 备案反查
     "fofa": True,        # FOFA 域名/备案资产查询
     "subdomain": True,   # 子域名收集
+    "dnsrec": True,      # 域名解析记录(A/AAAA/CNAME/MX/NS/TXT)
     "cidr": True,        # C 段(填了才生效, 可单独关)
     "portscan": True,    # 本地端口扫描
     "web": True,         # Web 服务识别(标题/指纹/favicon)
@@ -35,8 +36,9 @@ DEFAULT_STAGES = {
 }
 STAGE_LABELS = {
     "beian": "备案反查", "fofa": "FOFA 查询", "subdomain": "子域名收集",
-    "cidr": "C 段", "portscan": "端口扫描", "web": "Web 服务识别",
-    "shodan": "Shodan 补盲", "auto_cidr": "自动推导 C 段",
+    "dnsrec": "解析记录", "cidr": "C 段", "portscan": "端口扫描",
+    "web": "Web 服务识别", "shodan": "Shodan 补盲",
+    "auto_cidr": "自动推导 C 段",
 }
 
 
@@ -56,9 +58,9 @@ SECOND_LEVEL_SUFFIX = {
 }
 
 # 公共管理域后缀: 这些域下的二级域是"行政/机构父域", 三级域才是真正独立的
-# 单位(whly.hebei.gov.cn=文旅厅, scjg.hebei.gov.cn=市场监管局, 互不隶属)。
-# 绝不能像 com.cn 那样归并到二级, 否则 whly.hebei.gov.cn -> hebei.gov.cn,
-# FOFA 一查 domain="hebei.gov.cn" 会把全省政府资产都捞进来。
+# 单位(whly.example.gov.cn=文旅厅, scjg.example.gov.cn=市场监管局, 互不隶属)。
+# 绝不能像 com.cn 那样归并到二级, 否则 whly.example.gov.cn -> example.gov.cn,
+# FOFA 一查 domain="example.gov.cn" 会把全省政府资产都捞进来。
 PUBLIC_ADMIN_SUFFIX = {
     "gov.cn", "edu.cn", "ac.cn", "mil.cn", "gov.hk", "edu.hk",
     "gov.tw", "edu.tw", "gov.uk", "ac.uk",
@@ -71,9 +73,9 @@ def root_domain(host: str) -> str:
 
     www.example.com            -> example.com
     a.b.example.com.cn         -> example.com.cn        (商业二级后缀: 归并到 eTLD+1)
-    whly.hebei.gov.cn          -> whly.hebei.gov.cn     (政府域: 单位级, 不归并)
-    www.whly.hebei.gov.cn      -> whly.hebei.gov.cn     (政府域: 只剥 www)
-    hebeitour.gov.cn           -> hebeitour.gov.cn
+    whly.example.gov.cn          -> whly.example.gov.cn     (政府域: 单位级, 不归并)
+    www.whly.example.gov.cn      -> whly.example.gov.cn     (政府域: 只剥 www)
+    example.gov.cn           -> example.gov.cn
     example.com                -> example.com
     1.2.3.4 / 空               -> ""
     """

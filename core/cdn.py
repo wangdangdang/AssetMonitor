@@ -100,19 +100,18 @@ def _dns_throttle():
 
 
 def cname_of(host: str, timeout: int = 6) -> str:
-    """用 DoH 查 CNAME 记录, 查不到返回空串."""
+    """查 CNAME 记录, 查不到返回空串.
+
+    走 dnsrec 的原生 UDP DNS(53), 不用 DoH —— 这台服务器上 DoH 端点
+    (dns.alidns.com:443) 是直接被 reset 的, 之前 CDN 判定其实一直失效。
+    """
     if not host:
         return ""
-    _dns_throttle()
     try:
-        data = webclient.http_get_json(
-            DOH_URL, params={"name": host, "type": "CNAME"}, timeout=timeout)
-        for ans in data.get("Answer") or []:
-            if int(ans.get("type") or 0) == 5:      # 5 = CNAME
-                return (ans.get("data") or "").rstrip(".").lower()
+        from . import dnsrec
+        return dnsrec.cname_of(host)
     except Exception:
         return ""
-    return ""
 
 
 def vendor_from_cname(cname: str) -> str:

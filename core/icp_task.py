@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 import logging
+import random
 import threading
 import time
 
@@ -151,9 +152,13 @@ def start_plan(plan: dict) -> tuple[bool, str, str]:
         try:
             for pair_i, (kw, qt) in enumerate(pairs):
                 qlabel = icp_query.QTYPE_LABEL.get(qt, qt)
-                # 第一组直接查; 之后每组先等待 query_interval 秒, 避免查太快被限流/验证码异常
+                # 第一组直接查; 之后每组先等待, 避免查太快被限流/验证码异常。
+                # 等待时长在 query_interval ~ query_interval*1.6 之间随机:
+                # 固定节拍是典型的机器行为, 容易被备案接口的风控识别。
                 if pair_i > 0 and query_interval > 0:
-                    for left in range(query_interval, 0, -1):
+                    wait_s = query_interval + random.randint(
+                        0, max(1, int(query_interval * 0.6)))
+                    for left in range(wait_s, 0, -1):
                         progress(pairs_done, len(pairs), 0, 0,
                                  "等待 %ds 后查 %s / %s" % (left, kw, qlabel))
                         time.sleep(1)

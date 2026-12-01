@@ -7,9 +7,10 @@
 from __future__ import annotations
 import logging
 import os
+import socket
 import threading
 
-from . import (asyncutil, beian, cdn, control, differ, fofa, notify,
+from . import (asyncutil, beian, cdn, control, differ, dnsrec, fofa, notify,
                portscan, servicecat, shodan_api, store, subdomain, webprobe)
 from . import targets as tgt
 
@@ -156,7 +157,7 @@ def _is_owned_domain(d: str, roots: list[str]) -> bool:
 
 
 def _icp_base(icp: str) -> str:
-    """备案号去后缀: 京ICP备12345678号-15 -> 京ICP备12345678号."""
+    """备案号去后缀: 冀ICP备11012692号-15 -> 冀ICP备11012692号."""
     s = (icp or "").strip()
     return s.split("-")[0] if s else ""
 
@@ -166,13 +167,13 @@ def _domain_trusted(d: str, trusted_roots: list[str],
     """判断 FOFA/备案 查回的一个域名能否确认属于客户.
 
     这是反复踩的坑: FOFA 记录的 domain 字段是"该 IP 上挂的**所有**域名",
-    共享 IP 会把别人的域名(jeffcasper.com)、上级父域(hebei.gov.cn)一起
+    共享 IP 会把别人的域名(jeffcasper.com)、上级父域(example.gov.cn)一起
     带回来。宁可少收, 也不能把别人的资产当客户去挖。
 
     **唯一可信证据: 域名等于已知客户域, 或为其子域。**
-      - whly.hebei.gov.cn     等于客户域        -> 可信
-      - www.whly.hebei.gov.cn 是客户域子域      -> 可信
-      - hebei.gov.cn          是客户域的父域    -> 不可信(省级父域下几十个厅局)
+      - whly.example.gov.cn     等于客户域        -> 可信
+      - www.whly.example.gov.cn 是客户域子域      -> 可信
+      - example.gov.cn          是客户域的父域    -> 不可信(省级父域下几十个厅局)
       - jeffcasper.com        无关域名          -> 不可信
 
     为什么不用 FOFA 的 icp 字段判: 该字段是"整条记录"的备案号, 同一 IP
@@ -274,7 +275,16 @@ def _build_ledger_entries(assets: list[dict], domains: list[str]) -> list[dict]:
             }
             continue
 
-        if port and ip:
+        via_dom = bool(a.get("_via_domain")) and bool(a.get("domain"))
+        if port and via_dom:
+            # 域名探测出来的端口: 唯一键用「域名:端口」。
+            # 同一台服务器上并存的多个域名各有自己的一行, 不会互相覆盖;
+            # ip 只作为"解析到哪台机器"的附注, 不再是资产主体。
+            key = "%s:%s" % (a["domain"], port)
+            put(key, {**common, "atype": "端口", "asset": key,
+                      "domain": attribute(a["domain"]), "ip": ip,
+                      "port": port, "_via_domain": True})
+        elif port and ip:
             key = "%s:%s" % (ip, port)
             put(key, {**common, "atype": "端口", "asset": key,
                       "domain": ip2domain.get(ip, ""), "ip": ip, "port": port})
@@ -290,6 +300,29 @@ def _build_ledger_entries(assets: list[dict], domains: list[str]) -> list[dict]:
         # 注意 *_unknown(归属待确认的C段) 不在集合里, 一律按未验证处理
         e["verified"] = 1 if e.get("source") in VERIFIED_SOURCES else 0
     return list(merged.values())
+
+
+def _drop_full_open(items: list[dict], n_ports: int) -> tuple[list[dict], set]:
+    """剔除"全端口回包"的 IP。
+
+    防火墙 SYN 代理 / CDN 节点 / 负载设备会把没开放的端口也回 SYN-ACK,
+    表现为某个 IP 几乎所有探测端口都"开放", 实际应用层一个都连不上。
+    这类结果整 IP 丢弃, 否则台账会被上千条无意义的 IP:端口 淹没,
+    真实资产反而被埋掉(某运营商那轮 2924 条里 2913 条是这样来的)。
+    """
+    if not items or n_ports <= 0:
+        return items, set()
+    per_ip: dict[str, int] = {}
+    for it in items:
+        ip = it.get("ip") or ""
+        if ip:
+            per_ip[ip] = per_ip.get(ip, 0) + 1
+    # 90% 以上端口都"开放"才判定; 起码 30 个, 免得 common(47端口)这类小集合误伤
+    th = max(30, int(n_ports * 0.9))
+    bad = {ip for ip, n in per_ip.items() if n >= th}
+    if not bad:
+        return items, bad
+    return [it for it in items if (it.get("ip") or "") not in bad], bad
 
 
 def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
@@ -351,6 +384,7 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
         seed_roots: list[str] = []
         n_seed_ip = 0
         n_v6 = 0
+        n_nondomain = 0
         for sd in seed_rows:
             a = str(sd.get("asset") or "").strip()
             if not a:
@@ -364,6 +398,10 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
                 # IPv6 地址: 保留在种子池里, 但不拿去做子域分析
                 # (is_ip 只认 IPv4, 若不拦住会被当域名去 crt.sh/DNS 爆破, 白跑)
                 n_v6 += 1
+            elif tgt.classify(a) != "domain":
+                # 备案里的 APP/小程序名称是中文(如"某地市APP"), 不是域名,
+                # 拿去做 crt.sh / DNS 爆破只会白跑, 直接跳过
+                n_nondomain += 1
             else:
                 rd = tgt.root_domain(a) or a
                 if rd not in domains and rd not in seed_roots:
@@ -371,8 +409,8 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
         for rd in seed_roots:
             if rd not in domains:
                 domains.append(rd)
-        log.info("[种子] 从种子池读取 %d 条基础资产: %d 个主域名, %d 个 IPv4(扫端口), %d 个 IPv6(保留不分析)",
-                 len(seed_rows), len(seed_roots), n_seed_ip, n_v6)
+        log.info("[种子] 从种子池读取 %d 条基础资产: %d 个主域名, %d 个 IPv4(扫端口), %d 个 IPv6(保留不分析), %d 条非域名(APP/小程序, 跳过)",
+                 len(seed_rows), len(seed_roots), n_seed_ip, n_v6, n_nondomain)
 
     # 手填/粘贴的 domains 里可能混了 IP / C 段 / 子域名, 逐一处理:
     #   IP、C 段   -> 直接进扫描目标, 否则会拿 IP 去查 crt.sh(查不到还白等)
@@ -417,7 +455,7 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
 
         **无论哪个阶段, 域名都必须过归属校验**: FOFA 一条记录的 domain
         字段是"该 IP 上挂的所有域名", 共享 IP 会带回别人的域名和上级父域
-        (hebei.gov.cn / jeffcasper.com 就是这么漏进来的)。不可信的域名
+        (example.gov.cn / jeffcasper.com 就是这么漏进来的)。不可信的域名
         一律剔除, 该记录若只剩 IP 就只留 IP 当线索, 绝不进种子池当锚点。
         """
         seed_items = []
@@ -575,6 +613,23 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
         log.info("[子域] 跳过(未开启或无主域名)")
 
     ck()
+    # ---------- 阶段 3.5: 域名解析记录 (A/AAAA/CNAME/MX/NS/TXT) ----------
+    # 主域名查全套记录(含邮件/权威/文本), 子域名只查 A/AAAA/CNAME —— 子域一般
+    # 不自己托管邮件, 全查等于白白多打三倍请求。
+    dns_rows: list[dict] = []      # 本轮解析记录, 端口阶段要用它拿 域名->IP 映射
+    dns_enabled = bool(st.get("dnsrec", True))
+    if dns_enabled and (domains or alive_subs):
+        dns_names = sorted(set(domains) | set(alive_subs.keys()))
+        log.info("[解析] 查询 %d 个域名的解析记录(主域查全套, 子域查 A/AAAA/CNAME)...",
+                 len(dns_names))
+        dns_rows = dnsrec.collect(dns_names, full_types_for=set(domains))
+        store.save_dns_records(pid, run_id, dns_rows)
+    elif dns_enabled:
+        log.info("[解析] 无已发现域名, 跳过")
+    else:
+        log.info("[解析] 跳过(阶段已关闭)")
+
+    ck()
     ck()
     # ---------- 阶段 4: C 段 (可单独关闭) ----------
     if st["auto_cidr"]:
@@ -588,6 +643,8 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
                 cidrs.append(c)
         log.info("[C段] 自动推导 %d 个 /24: %s",
                  len(derived), ", ".join(sorted(derived)))
+    # C 段里"确认归属客户"的 IP: 这类是真 IP 资产, 进端口扫描队列
+    cidr_confirmed: set[str] = set()
     if st["cidr"] and cidrs:
         if can_fofa():
             log.info("[C段] FOFA 查询 %d 个网段 (合并为 1 次请求)", len(cidrs))
@@ -620,6 +677,7 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
                         other_ips.add(ip)
 
                 total_ips = len(owned_ips | other_ips)
+                cidr_confirmed = set(owned_ips)
                 log.info("[C段] 段内 %d 个 IP: 确认归属客户 %d 个, 未确认 %d 个",
                          total_ips, len(owned_ips), len(other_ips - owned_ips))
                 if owned_ips:
@@ -639,66 +697,127 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
         log.info("[C段] 无目标网段, 跳过")
 
     ck()
-    # ---------- 阶段 5: 本地端口扫描 ----------
+    # ---------- 阶段 5: 端口探测 (IP 与域名分开, 不互相转换) ----------
+    # 两类基础资产各走各的路:
+    #   IP 类  (种子池里的 IP / 手填 IP / C 段里确认归属的 IP) -> 探这个 IP 的端口
+    #   域名类 (主域名 / 已解析的子域名)                       -> 探这个域名自己的端口
+    #
+    # 为什么不再把域名解析出的 IP 丢进扫描队列: 域名常指向 CDN / 负载均衡 / 共享
+    # 虚拟主机, 解析到的 IP 往往不是客户自己的机器。按 IP 去扫, 台账里会塞满
+    # "别人机器上开着的端口", 既不准, 又会把真正的资产埋掉。
     open_ports: list[dict] = []
     if st["portscan"]:
-        ips = {a["ip"] for a in all_assets
-               if a.get("ip") and not str(a.get("source", "")).endswith("_unknown")}
-        ips |= set(alive_subs.values())
-        ips |= set(explicit_ips)
-        ips.discard("")
-        if cdn_ips:
-            before = len(ips)
-            ips -= set(cdn_ips)
-            if len(ips) < before:
-                log.info("[端口] 排除 %d 个 CDN/托管 IP, 实际扫描 %d 个",
-                         before - len(ips), len(ips))
         ports = portscan.parse_ports(p.get("ports") or "top1000")
         if extra_ports:
             ports = sorted(set(ports) | set(extra_ports))
-        log.info("[端口] %d 个 IP x %d 个端口 (并发 %s, 超时 %ss)",
-                 len(ips), len(ports), p.get("concurrency"), p.get("timeout"))
-        if ips:
-            # sink 实时收下每个开放端口: 用户中途点停止时, 已扫到的不丢
-            sink: list[dict] = []
-            pstats: dict = {}
-            try:
-                open_ports = portscan.scan_targets(
-                    sorted(ips), ports,
-                    concurrency=int(p.get("concurrency") or 1000),
-                    timeout=int(p.get("timeout") or 2),
-                    control=ctl, sink=sink, stats=pstats)
-                log.info("[端口] 开放 %d / 明确关闭 %d / 无响应 %d"
-                         " (二次探测补回 %d)",
-                         pstats.get("open", 0), pstats.get("closed", 0),
-                         pstats.get("filtered", 0),
-                         pstats.get("saved_by_retry", 0))
-                if holder is not None:
-                    holder["port_stats"] = pstats
-            except control.ScanStopped:
-                for op in sink:
-                    all_assets.append({
-                        "source": "portscan", "ip": op["ip"], "port": op["port"],
-                        "service": op["service"],
-                        "banner": op["banner"] or (
-                            "TCP可达·应用层无响应(疑似防火墙SYN代理)"
-                            if op.get("silent") else ""),
-                        "domain": "", "title": "", "server": "",
-                    })
-                log.info("[端口] 已停止, 保留中断前扫到的 %d 个开放端口", len(sink))
-                raise
-        for op in open_ports:
+        conc = int(p.get("concurrency") or 1000)
+        tmo = int(p.get("timeout") or 2)
+
+        # 域名 -> 解析 IP: 优先用本轮解析阶段采到的 A 记录, 其次用子域阶段的
+        # 结果, 都没有才现查一次。入库时要知道这个域名落在哪个 IP 上。
+        dom_ip: dict[str, str] = {}
+        for r in dns_rows:
+            if r.get("rtype") == "A" and r.get("domain"):
+                dom_ip.setdefault(str(r["domain"]), str(r["value"]))
+        for d, ip in alive_subs.items():
+            if ip:
+                dom_ip.setdefault(d, ip)
+        for d in domains:
+            if d not in dom_ip:
+                try:
+                    ip = socket.gethostbyname(d)
+                    if tgt.is_ip(ip):
+                        dom_ip[d] = ip
+                except Exception:
+                    pass
+
+        def port_asset(op: dict, via_domain: bool) -> dict:
+            """把 portscan 的一条开放端口转成资产条目."""
             info = servicecat.classify(op["service"], op["port"], op["banner"])
             os_name = info.get("os") or ""
-            all_assets.append({
-                "source": "portscan", "ip": op["ip"], "port": op["port"],
+            target = str(op.get("ip") or "")     # 域名目标时这里是域名
+            return {
+                "source": "portscan",
+                "ip": (dom_ip.get(target, "") if via_domain else target),
+                "port": op["port"],
                 "service": op["service"],
                 "banner": op["banner"] or (
                     "TCP可达·应用层无响应(疑似防火墙SYN代理)"
                     if op.get("silent") else ""),
-                "domain": "", "title": "",
-                "server": "", "tech": ("OS:" + os_name) if os_name else "",
-            })
+                "domain": target if via_domain else "",
+                "title": "", "server": "",
+                "tech": ("OS:" + os_name) if os_name else "",
+                "_via_domain": via_domain,
+            }
+
+        def probe(targets: set[str], via_domain: bool) -> list[dict]:
+            """探一组目标; 结果里的 ip 对域名目标是域名, 由 port_asset 换回 IP."""
+            if not targets:
+                return []
+            log.info("[端口] %s %d 个目标 x %d 个端口 (并发 %s, 超时 %ss)",
+                     "域名" if via_domain else "IP",
+                     len(targets), len(ports), conc, tmo)
+            sink: list[dict] = []      # 实时收下每个开放端口, 中途停止时不丢
+            pstats: dict = {}
+            try:
+                got = portscan.scan_targets(
+                    sorted(targets), ports, concurrency=conc, timeout=tmo,
+                    control=ctl, sink=sink, stats=pstats)
+            except control.ScanStopped:
+                sink, _bad = _drop_full_open(sink, len(ports))
+                for op in sink:
+                    all_assets.append(port_asset(op, via_domain))
+                log.info("[端口] 已停止, 保留中断前扫到的 %d 个开放端口", len(sink))
+                raise
+            log.info("[端口] 开放 %d / 明确关闭 %d / 无响应 %d (二次探测补回 %d)",
+                     pstats.get("open", 0), pstats.get("closed", 0),
+                     pstats.get("filtered", 0), pstats.get("saved_by_retry", 0))
+            # 全端口回包设备的结果是假的, 入库前整目标剔除
+            got, bad = _drop_full_open(got, len(ports))
+            if bad:
+                pstats["rejected_full_open"] = len(bad)
+                log.warning("[端口] 疑似全端口回包设备(防火墙SYN代理/CDN节点), "
+                            "剔除 %d 个目标: %s; 剩余开放端口 %d 个",
+                            len(bad), ", ".join(sorted(bad))[:200], len(got))
+            if holder is not None:
+                # IP 和域名是两次独立扫描, 统计要累加 —— 直接覆盖的话, 任务
+                # 结束时的汇总只会计入后跑的那一路
+                agg = holder.setdefault("port_stats", {})
+                for k, v in pstats.items():
+                    if isinstance(v, (int, float)):
+                        agg[k] = agg.get(k, 0) + v
+            for op in got:
+                op["_via_domain"] = via_domain
+            return got
+
+        # --- 目标一: IP. 只认显式给出的 IP, 不从任何域名反推 ---
+        ip_targets = {x for x in (set(explicit_ips) | cidr_confirmed)
+                      if tgt.is_ip(x)}
+        if cdn_ips:
+            before = len(ip_targets)
+            ip_targets -= set(cdn_ips)
+            if len(ip_targets) < before:
+                log.info("[端口] 排除 %d 个 CDN/托管 IP, 实际扫描 %d 个",
+                         before - len(ip_targets), len(ip_targets))
+
+        # --- 目标二: 域名. 用域名直接连, 不再先解析成 IP 当 IP 资产扫 ---
+        domain_targets = {d for d in (set(domains) | set(alive_subs.keys()))
+                          if d and tgt.classify(d) == "domain"}
+        cdn_only = {d for d in domain_targets
+                    if dom_ip.get(d) and dom_ip[d] in cdn_ips}
+        if cdn_only:
+            domain_targets -= cdn_only
+            log.info("[端口] %d 个域名整个落在 CDN/托管节点上, 探它等于探别人的"
+                     "边缘节点, 跳过: %s", len(cdn_only),
+                     ", ".join(sorted(cdn_only))[:200])
+
+        log.info("[端口] 目标构成: %d 个 IP(种子池/手填/C段) + %d 个域名(主域+子域);"
+                 " 域名解析出的 IP 不再单列扫描", len(ip_targets), len(domain_targets))
+
+        open_ports = (probe(ip_targets, via_domain=False)
+                      + probe(domain_targets, via_domain=True))
+        for op in open_ports:
+            all_assets.append(port_asset(op, bool(op.get("_via_domain"))))
         silent_n = sum(1 for op in open_ports if op.get("silent"))
         log.info("    端口可达 %d 个(其中确认有服务响应 %d 个, 仅TCP可达 %d 个)",
                  len(open_ports), len(open_ports) - silent_n, silent_n)
@@ -712,11 +831,21 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
         for a in all_assets:
             if not a.get("port") and a.get("domain") and a.get("ip"):
                 ip2domain.setdefault(a["ip"], a["domain"])
-        cands = [{"ip": op["ip"], "port": op["port"],
-                  "host": ip2domain.get(op["ip"], "")}
-                 for op in open_ports
-                 if servicecat.is_web_candidate(op["port"], op["service"],
-                                                op["banner"])]
+        # 域名探测出来的端口: 直接用域名连、Host 也用域名, 这样命中是这个域名
+        # 自己的站点(同一 IP 上挂多个站点时, 用 IP 连会拿到别人的页面)
+        dom_ports = {(op["ip"], op["port"]) for op in open_ports
+                     if op.get("_via_domain")}
+        cands = []
+        for op in open_ports:
+            if not servicecat.is_web_candidate(op["port"], op["service"],
+                                               op["banner"]):
+                continue
+            if op.get("_via_domain"):
+                cands.append({"ip": op["ip"], "port": op["port"],
+                              "host": op["ip"]})
+            else:
+                cands.append({"ip": op["ip"], "port": op["port"],
+                              "host": ip2domain.get(op["ip"], "")})
         log.info("[Web] 探测 %d/%d 个端口...", len(cands), len(open_ports))
         web_hits = webprobe.probe_web(cands, timeout=6, concurrency=30)
         log.info("    识别到 %d 个 Web 服务", len(web_hits))
@@ -732,13 +861,18 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
             title = w["title"]
             if w.get("blocked"):
                 title = (title + " · WAF拦截") if title else "WAF拦截页"
+            via_dom = (w["ip"], w["port"]) in dom_ports
             all_assets.append({
-                "source": "webprobe", "ip": w["ip"], "port": w["port"],
+                "source": "webprobe",
+                "ip": dom_ip.get(w["ip"], "") if via_dom else w["ip"],
+                "port": w["port"],
                 "service": w["scheme"], "banner": w["server"],
-                "domain": "", "title": title, "server": w["server"],
+                "domain": w["ip"] if via_dom else "",
+                "title": title, "server": w["server"],
                 "category": "web", "url": w["url"],
                 "tech": ",".join(tech),
                 "favicon": str(w["favicon"]) if w["favicon"] else "",
+                "_via_domain": via_dom,
             })
             body_texts.append(w.get("body") or "")
 
@@ -769,12 +903,19 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
     if st["shodan"] and skey and open_ports:
         log.info("[Shodan] 补查 %d 个开放端口...", len(open_ports))
         for op in open_ports:
-            info = shodan_api.shodan_lookup(op["ip"], skey)
+            # 域名目标的 op["ip"] 是域名, Shodan 只认 IP, 先换成解析地址
+            via_dom = bool(op.get("_via_domain"))
+            real_ip = dom_ip.get(op["ip"], "") if via_dom else op["ip"]
+            if not real_ip:
+                continue
+            info = shodan_api.shodan_lookup(real_ip, skey)
             if info and op["port"] in info["banners"]:
                 all_assets.append({
-                    "source": "shodan", "ip": op["ip"], "port": op["port"],
+                    "source": "shodan", "ip": real_ip, "port": op["port"],
                     "service": "", "banner": info["banners"][op["port"]],
-                    "domain": "", "title": "", "server": "",
+                    "domain": op["ip"] if via_dom else "",
+                    "title": "", "server": "",
+                    "_via_domain": via_dom,
                 })
     else:
         log.info("[Shodan] 跳过")
@@ -791,6 +932,10 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
     if prev_run and cur_run and cur_run["run_id"] == run_id:
         d = differ.diff_runs(store.get_run_assets(pid, prev_run["run_id"]),
                              store.get_run_assets(pid, run_id))
+        # 解析记录单独一张快照表, 一并对比(阶段关掉时不比, 免得整批报"消失")
+        if dns_enabled:
+            d["dns"] = differ.diff_dns(store.get_run_dns(pid, prev_run["run_id"]),
+                                       store.get_run_dns(pid, run_id))
         report = differ.format_report(d, prev_run["run_id"], run_id)
         notify.notify_all({
             "dingtalk_webhook": p.get("dingtalk_webhook", ""),

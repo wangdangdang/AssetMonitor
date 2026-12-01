@@ -135,6 +135,22 @@ CREATE TABLE IF NOT EXISTS seeds (
     UNIQUE(project_id, asset)
 );
 CREATE INDEX IF NOT EXISTS idx_seeds_proj ON seeds(project_id);
+
+-- 域名解析记录快照: 每轮扫描存一份, 供日更对比"解析增减/换 IP"
+-- 一条 = (域名, 类型, 值); 同一轮内重复的用 UNIQUE 顶掉
+CREATE TABLE IF NOT EXISTS dns_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    run_id TEXT NOT NULL,
+    ts DATETIME DEFAULT CURRENT_TIMESTAMP,
+    domain TEXT NOT NULL,
+    rtype TEXT NOT NULL,
+    value TEXT NOT NULL,
+    ttl INTEGER DEFAULT 0,
+    UNIQUE(project_id, run_id, domain, rtype, value)
+);
+CREATE INDEX IF NOT EXISTS idx_dns_proj_run ON dns_records(project_id, run_id);
+CREATE INDEX IF NOT EXISTS idx_dns_proj_dom ON dns_records(project_id, domain);
 """
 
 
@@ -401,6 +417,25 @@ def get_run_assets(project_id: int, run_id: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def mark_stale_runs(note: str = "服务重启, 任务中断") -> int:
+    """启动时把残留的 running/stopping 任务标记为 stopped.
+
+    进程一重启, 内存里的运行状态就没了, 但数据库里还挂着 running ——
+    调度器看到最近一轮是 running 就会一直跳过该项目, 自动日更从此不再触发
+    (2026-12-01 部署时踩过: 重启打断了正在跑的任务, 日更卡死)。
+    """
+    with get_conn() as conn:
+        cur = conn.execute(
+            """UPDATE scan_runs SET status='stopped', finished_at=?,
+                      summary=CASE WHEN IFNULL(summary,'')='' THEN ? ELSE summary END
+               WHERE status IN ('running','stopping')""",
+            (_now(), note))
+        n = cur.rowcount
+    if n:
+        log.warning("启动清理: %d 个残留任务标记为已停止(%s)", n, note)
+    return n
+
+
 def latest_two_finished_runs(project_id: int) -> tuple[dict | None, dict | None]:
     """取最近两轮已完成的扫描, 供 diff"""
     with get_conn() as conn:
@@ -430,6 +465,120 @@ def save_assets(project_id: int, run_id: str, assets: list[dict]):
                       :banner, :domain, :title, :server)""",
             [{**a, "project_id": project_id, "run_id": run_id} for a in assets])
     log.info("项目 %s 本轮 [%s] 入库 %d 条资产", project_id, run_id, len(assets))
+
+
+# ============ 域名解析记录快照 ============
+def save_dns_records(project_id: int, run_id: str, records: list[dict]):
+    """保存一轮的解析记录快照(同一轮重复记录由 UNIQUE 顶掉)."""
+    if not records:
+        return
+    with get_conn() as conn:
+        conn.executemany(
+            """INSERT OR IGNORE INTO dns_records
+               (project_id, run_id, domain, rtype, value, ttl)
+               VALUES(:project_id, :run_id, :domain, :rtype, :value, :ttl)""",
+            [{**r, "project_id": project_id, "run_id": run_id,
+              "ttl": int(r.get("ttl") or 0)} for r in records])
+    log.info("项目 %s 本轮 [%s] 入库 %d 条解析记录", project_id, run_id, len(records))
+
+
+def get_run_dns(project_id: int, run_id: str) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT domain, rtype, value, ttl FROM dns_records
+               WHERE project_id=? AND run_id=? ORDER BY domain, rtype""",
+            (project_id, run_id)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_dns_view(project_id: int, q: str = "") -> dict:
+    """解析记录视图: 取最近一轮采集到记录的快照, 与再上一轮比对.
+
+    这里不要求轮次已完成 —— 解析阶段排在端口扫描之前, 一轮扫描要跑几小时,
+    等它整体 done 再显示等于"刚采完也看不见"。
+    """
+    with get_conn() as conn:
+        runs = conn.execute(
+            """SELECT run_id, started_at, status FROM scan_runs
+               WHERE project_id=? ORDER BY id DESC LIMIT 30""",
+            (project_id,)).fetchall()
+        picked: list[dict] = []
+        for r in runs:
+            n = conn.execute(
+                "SELECT COUNT(*) FROM dns_records WHERE project_id=? AND run_id=?",
+                (project_id, r["run_id"])).fetchone()[0]
+            if n:
+                picked.append(dict(r))
+            if len(picked) == 2:
+                break
+    empty = {"rows": [], "stats": {"all": 0, "new": 0, "changed": 0,
+                                   "gone": 0, "domains": 0, "records": 0},
+             "run_id": "", "prev_run_id": "", "run_at": "", "prev_at": "",
+             "running": False}
+    if not picked:
+        return empty
+
+    cur_run = picked[0]
+    prev_run = picked[1] if len(picked) > 1 else None
+    cur = get_run_dns(project_id, cur_run["run_id"])
+    prev = get_run_dns(project_id, prev_run["run_id"]) if prev_run else []
+    if not cur and not prev:
+        return {**empty, "run_id": cur_run["run_id"],
+                "prev_run_id": (prev_run or {}).get("run_id", ""),
+                "run_at": cur_run["started_at"],
+                "prev_at": (prev_run or {}).get("started_at", "")}
+
+    prev_keys = {(r["domain"], r["rtype"], r["value"]) for r in prev}
+    cur_keys = {(r["domain"], r["rtype"], r["value"]) for r in cur}
+    prev_pairs: dict[tuple, set] = {}
+    for r in prev:
+        prev_pairs.setdefault((r["domain"], r["rtype"]), set()).add(r["value"])
+    cur_pairs: dict[tuple, set] = {}
+    for r in cur:
+        cur_pairs.setdefault((r["domain"], r["rtype"]), set()).add(r["value"])
+
+    out: list[dict] = []
+    for r in cur:
+        k = (r["domain"], r["rtype"], r["value"])
+        pair = (r["domain"], r["rtype"])
+        if not prev_run:
+            st = "new"                      # 只有一轮, 谈不上对比
+        elif k in prev_keys:
+            st = "same"
+        elif pair in prev_pairs:
+            st = "changed"                  # 同域名同类型, 值变了
+        else:
+            st = "new"
+        out.append({**r, "status": st,
+                    "prev_value": "" if st != "changed" else
+                    ", ".join(sorted(prev_pairs.get(pair, set()) - {r["value"]}))})
+    if prev_run:
+        for r in prev:
+            k = (r["domain"], r["rtype"], r["value"])
+            if k in cur_keys:
+                continue
+            if (r["domain"], r["rtype"]) in cur_pairs:
+                continue                    # 同类型还有别的值 -> 已计入 changed
+            out.append({**r, "status": "gone", "prev_value": ""})
+
+    if q:
+        ql = q.lower()
+        out = [r for r in out
+               if ql in r["domain"].lower() or ql in r["value"].lower()]
+    out.sort(key=lambda r: (r["domain"], r["rtype"], r["value"]))
+    stats = {
+        "all": len(out),
+        "new": sum(1 for r in out if r["status"] == "new"),
+        "changed": sum(1 for r in out if r["status"] == "changed"),
+        "gone": sum(1 for r in out if r["status"] == "gone"),
+        "domains": len({r["domain"] for r in out}),
+        "records": len({(r["domain"], r["rtype"]) for r in out}),
+    }
+    return {"rows": out, "stats": stats, "run_id": cur_run["run_id"],
+            "prev_run_id": (prev_run or {}).get("run_id", ""),
+            "run_at": cur_run["started_at"],
+            "prev_at": (prev_run or {}).get("started_at", ""),
+            "running": cur_run.get("status") in ("running", "paused", "stopping")}
 
 
 # ============ 资产台账 (累计, 每轮扫描后 upsert) ============
@@ -861,6 +1010,17 @@ def add_seeds(project_id: int, items: list[dict]) -> int:
             "SELECT COUNT(*) c FROM seeds WHERE project_id=?", (project_id,)).fetchone()["c"]
     log.info("种子池新增 %d 条 (累计 %d)", after - before, after)
     return after - before
+
+
+def count_seeds(project_id: int) -> int:
+    """种子池条数(概览页只显示数量, 不必把整池拉出来)."""
+    with get_conn() as conn:
+        try:
+            row = conn.execute("SELECT COUNT(*) AS c FROM seeds WHERE project_id=?",
+                               (project_id,)).fetchone()
+            return int(row["c"]) if row else 0
+        except Exception:
+            return 0
 
 
 def list_seeds(project_id: int) -> list[dict]:
