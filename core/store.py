@@ -764,11 +764,13 @@ def sync_ledger(project_id: int, run_id: str, entries: list[dict]) -> dict:
     """把本轮扫描结果和「已确认台账」对比, 变化进待确认, 不直接改台账.
 
     对比基线是 ledger(人工确认过的台账), 不是昨天那轮扫描 ——
-    所以同一批没确认的资产只会报一次(再扫到只刷新 last_seen/hit_count),
-    确认后才进台账, 之后就不再算"新增"。
+    所以同一批没确认的资产不会因为又被扫到就变成"新增", 但**每轮都会重报**,
+    直到人工确认或忽略为止, 避免变化被后面的轮次淹没。
 
-    返回本轮**第一次**出现的变更(fresh_*), 推送只报这些; 重复检测到的
-    老变更不重复报。所有变更都落 ledger_pending 供前端人工处理。
+    返回:
+    - fresh_new / fresh_back / fresh_gone: 本轮第一次出现的变更(用于文案里的"本轮"数字)
+    - items: 当前所有 status='pending' 的变更(每轮全量, 推送用它逐条列出)
+    - pending: 待确认总数
     """
     now = _now()
     entries = list(entries or [])
@@ -849,11 +851,18 @@ def sync_ledger(project_id: int, run_id: str, entries: list[dict]) -> dict:
             "SELECT COUNT(*) c FROM ledger_pending"
             " WHERE project_id=? AND status='pending'",
             (project_id,)).fetchone()["c"]
+        # 全量待确认清单: 不确认的每轮都重报, 所以文案要拿完整列表
+        items = [dict(r) for r in conn.execute(
+            "SELECT change_type, asset, atype, domain, ip, port, service,"
+            " banner, title, source, verified, hit_count, first_seen"
+            " FROM ledger_pending WHERE project_id=? AND status='pending'"
+            " ORDER BY CASE change_type WHEN 'gone' THEN 1 ELSE 0 END, id",
+            (project_id,)).fetchall()]
 
     log.info("台账同步: 新资产 %d, 恢复上线 %d, 疑似下线 %d; 待确认累计 %d",
              len(fresh_new), len(fresh_back), len(fresh_gone), n_pending)
     return {"fresh_new": fresh_new, "fresh_back": fresh_back,
-            "fresh_gone": fresh_gone, "pending": n_pending,
+            "fresh_gone": fresh_gone, "pending": n_pending, "items": items,
             "changed": bool(fresh_new or fresh_back or fresh_gone)}
 
 

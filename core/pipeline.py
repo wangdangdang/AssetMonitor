@@ -1117,19 +1117,21 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
                 w_hook = gw
             else:
                 d_hook = gw
-    if chg["changed"]:
+    # 只要还有未确认的变化就推, 不光是本轮新出现的 —— 不确认的每天重报。
+    if chg["pending"]:
         text = changes.build_change_text(p.get("name", ""), run_id, chg,
                                          ledger_total, _platform_url())
-        title = "资产变化需确认 · " + (p.get("name") or "")
+        title = "资产变化待确认 · " + (p.get("name") or "")
+        kind = "有变化" if chg["changed"] else "重报未确认"
     else:
         text = changes.build_ok_text(p.get("name", ""), run_id,
                                      len(all_assets), ledger_total)
         title = "采集完成 · " + (p.get("name") or "")
+        kind = "无变化"
     if d_hook or w_hook:
         ok, err = notify.push_change(d_hook, w_hook, title, text)
         log.info("项目 [%s] 采集完成推送(%s): %s %s",
-                 p.get("name"), "有变化" if chg["changed"] else "无变化",
-                 "OK" if ok else "FAIL", err)
+                 p.get("name"), kind, "OK" if ok else "FAIL", err)
     else:
         log.warning("项目 [%s] 有 %d 条待确认变化, 但没配置任何群机器人",
                     p.get("name"), chg["pending"])
