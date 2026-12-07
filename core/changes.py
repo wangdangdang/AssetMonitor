@@ -89,6 +89,9 @@ def build_change_text(project_name: str, run_id: str, chg: dict,
     if total > len(news) + len(gones):
         lines.append("（另有 %d 条历史待确认本次未重复提醒）"
                      % (total - len(news) - len(gones)))
+    if len(news) + len(gones) > 50:
+        lines.append("变化集中（超过 50 条），多半是首次接入或大范围调整，"
+                     "可在「待确认」页点**全部确认纳入**一次性建立基线。")
     lines += [
         "确认后才纳入台账；不确认的不会每天重复报。",
     ]
