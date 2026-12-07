@@ -10,8 +10,9 @@ import os
 import socket
 import threading
 
-from . import (asyncutil, beian, cdn, control, differ, dnsrec, fofa, notify,
-               portscan, servicecat, shodan_api, store, subdomain, webprobe)
+from . import (asyncutil, beian, changes, cdn, control, dnsrec, fofa,
+               notify, portscan, servicecat, shodan_api, store, subdomain,
+               webprobe)
 from . import targets as tgt
 
 log = logging.getLogger("asset_monitor")
@@ -35,6 +36,26 @@ QUEUED: set[int] = set()
 def is_running(project_id: int) -> bool:
     with RUNNING_LOCK:
         return project_id in RUNNING
+
+
+def _platform_url() -> str:
+    """推送里给一个能点的入口地址(设置页可覆盖)."""
+    u = (store.get_setting("public_url") or "").strip()
+    if u:
+        return u.rstrip("/")
+    entry = (store.get_setting("security_entry") or "").strip()
+    port = os.environ.get("AM_PORT") or "8765"
+    ip = ""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("223.5.5.5", 80))
+        ip = s.getsockname()[0]
+        s.close()
+    except Exception:
+        pass
+    if not ip:
+        return ""
+    return "http://%s:%s/%s" % (ip, port, entry)
 
 
 def run_scan_async(project_id: int, override: dict | None = None) -> bool:
@@ -127,7 +148,7 @@ def run_scan(project: dict | int, override: dict | None = None) -> str:
         n = len(holder["assets"])
         store.save_assets(pid, run_id, holder["assets"])
         if holder["assets"]:
-            store.upsert_ledger(pid, _build_ledger_entries(
+            store.sync_ledger(pid, run_id, _build_ledger_entries(
                 holder["assets"], holder["domains"]))
         store.finish_run(pid, run_id, "stopped", n,
                          "已停止，保留已收集的 %d 条资产" % n)
@@ -167,13 +188,13 @@ def _domain_trusted(d: str, trusted_roots: list[str],
     """判断 FOFA/备案 查回的一个域名能否确认属于客户.
 
     这是反复踩的坑: FOFA 记录的 domain 字段是"该 IP 上挂的**所有**域名",
-    共享 IP 会把别人的域名(jeffcasper.com)、上级父域(example.gov.cn)一起
+    共享 IP 会把别人的域名(jeffcasper.com)、上级父域(hebei.gov.cn)一起
     带回来。宁可少收, 也不能把别人的资产当客户去挖。
 
     **唯一可信证据: 域名等于已知客户域, 或为其子域。**
-      - whly.example.gov.cn     等于客户域        -> 可信
-      - www.whly.example.gov.cn 是客户域子域      -> 可信
-      - example.gov.cn          是客户域的父域    -> 不可信(省级父域下几十个厅局)
+      - whly.hebei.gov.cn     等于客户域        -> 可信
+      - www.whly.hebei.gov.cn 是客户域子域      -> 可信
+      - hebei.gov.cn          是客户域的父域    -> 不可信(省级父域下几十个厅局)
       - jeffcasper.com        无关域名          -> 不可信
 
     为什么不用 FOFA 的 icp 字段判: 该字段是"整条记录"的备案号, 同一 IP
@@ -337,10 +358,10 @@ def _host_domain(host: str) -> str:
 def _row_domains(r: dict) -> list[str]:
     """取一条 FOFA 记录里的**具体域名**, host 优先、domain 字段兜底。
 
-    FOFA 的 domain 字段只给 eTLD+1(example.cn), 真正在跑的站点在 host 里
-    (portal.example.cn / he.yunws.example.cn)。只读 domain 会把粒度压成根域:
+    FOFA 的 domain 字段只给 eTLD+1(189.cn), 真正在跑的站点在 host 里
+    (clhd.he.189.cn / he.yunws.189.cn)。只读 domain 会把粒度压成根域:
     具体子域全丢, 而且根域会顺着种子池进下一轮, 让子域爆破跑去扫
-    整个集团大域(domain="example.cn" 直接 10000 条截断)。
+    整个集团大域(domain="189.cn" 直接 10000 条截断)。
 
     host 拿到域名时**不再并 domain 字段的根域** —— 否则等于又把根域塞回去。
     只有 host 是 IP(纯 IP 访问的站点)时才退回去看 domain 字段。
@@ -365,7 +386,7 @@ def _drop_full_open(items: list[dict], n_ports: int) -> tuple[list[dict], set]:
     防火墙 SYN 代理 / CDN 节点 / 负载设备会把没开放的端口也回 SYN-ACK,
     表现为某个 IP 几乎所有探测端口都"开放", 实际应用层一个都连不上。
     这类结果整 IP 丢弃, 否则台账会被上千条无意义的 IP:端口 淹没,
-    真实资产反而被埋掉(某运营商那轮 2924 条里 2913 条是这样来的)。
+    真实资产反而被埋掉(河北电信那轮 2924 条里 2913 条是这样来的)。
     """
     if not items or n_ports <= 0:
         return items, set()
@@ -465,7 +486,7 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
                 if sd.get("source") == "fofa_ip":
                     # IP 反查得到的域名: 入基础资产没问题, 但是否拿来深挖
                     # 子域要看它跟已知客户域有没有归属关系 —— 电信的 IP 上
-                    # 常挂着 example.cn 这类集团大域, 直接爆破会把整个集团域名
+                    # 常挂着 189.cn 这类集团大域, 直接爆破会把整个集团域名
                     # 拉进本项目, 几千条结果全是别人的站
                     if rd not in ip_dom_roots:
                         ip_dom_roots.append(rd)
@@ -533,7 +554,7 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
 
         **无论哪个阶段, 域名都必须过归属校验**: FOFA 一条记录的 domain
         字段是"该 IP 上挂的所有域名", 共享 IP 会带回别人的域名和上级父域
-        (example.gov.cn / jeffcasper.com 就是这么漏进来的)。不可信的域名
+        (hebei.gov.cn / jeffcasper.com 就是这么漏进来的)。不可信的域名
         一律剔除, 该记录若只剩 IP 就只留 IP 当线索, 绝不进种子池当锚点。
 
         seed_ip=False: 记录里的 IP 只当本轮线索, **不写进基础资产**。
@@ -558,8 +579,8 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
             # 归属未确认的(C 段场景)单独标记, 不参与端口扫描
             owned = r.get("_owned", True)
             title = r.get("title") or ""
-            # 域名取 host 里的具体站点(portal.example.cn), 不能只读 domain
-            # 字段(那只有根域 example.cn), 否则子域信息全丢、还会把根域带进种子池
+            # 域名取 host 里的具体站点(clhd.he.189.cn), 不能只读 domain
+            # 字段(那只有根域 189.cn), 否则子域信息全丢、还会把根域带进种子池
             dom_list = _row_domains(r)
             if dom_list:
                 if trust_domain:
@@ -710,7 +731,7 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
                     if not rd or rd in domains or rd in roots:
                         continue
                     # 只对落在已知客户域内的域名继续挖子域。IP 反查出来的
-                    # 域名本身可信(确实挂在这台机器上), 但 example.cn 这种集团
+                    # 域名本身可信(确实挂在这台机器上), 但 189.cn 这种集团
                     # 大域深挖下去上万条结果, 跟本项目没关系 —— 这类只进
                     # 种子池和台账展示, 不当爆破目标。
                     if not _is_owned_domain(rd, domains):
@@ -1077,24 +1098,40 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
 
     # ---------- 入库 ----------
     store.save_assets(pid, run_id, all_assets)
-    # 并入资产台账(累计视图), 本轮没出现的老资产会被标记 offline
+    # 关键口径: 和「人工确认过的台账」比对, 不是和上一轮扫描比对。
+    # 台账里已有的只刷新时间/字段; 新资产、疑似下线先落「待确认」,
+    # 人工确认后才进台账(见 store.sync_ledger)。
     ledger_entries = _build_ledger_entries(all_assets, domains)
-    store.upsert_ledger(pid, ledger_entries)
+    chg = store.sync_ledger(pid, run_id, ledger_entries)
+    ledger_total = store.ledger_stats(pid).get("all", 0)
 
-    # ---------- diff + 通知 ----------
-    prev_run, cur_run = store.latest_two_finished_runs(pid)
-    report = ""
-    if prev_run and cur_run and cur_run["run_id"] == run_id:
-        d = differ.diff_runs(store.get_run_assets(pid, prev_run["run_id"]),
-                             store.get_run_assets(pid, run_id))
-        # 解析记录单独一张快照表, 一并对比(阶段关掉时不比, 免得整批报"消失")
-        if dns_enabled:
-            d["dns"] = differ.diff_dns(store.get_run_dns(pid, prev_run["run_id"]),
-                                       store.get_run_dns(pid, run_id))
-        report = differ.format_report(d, prev_run["run_id"], run_id)
-        notify.notify_all({
-            "dingtalk_webhook": p.get("dingtalk_webhook", ""),
-            "wecom_webhook": p.get("wecom_webhook", ""),
-        }, f"【{p['name']}】\n{report}")
+    # ---------- 通知 ----------
+    # 采集完就推一条: 有变化 -> 列出变化并要求人工确认; 没变化 -> 一行简报。
+    d_hook = (p.get("dingtalk_webhook") or "").strip()
+    w_hook = (p.get("wecom_webhook") or "").strip()
+    if not d_hook and not w_hook:
+        # 项目没单独配, 用设置页的全局机器人
+        gw = (store.get_setting("notify_webhook") or "").strip()
+        if gw:
+            if (store.get_setting("notify_kind") or "dingtalk") == "wecom":
+                w_hook = gw
+            else:
+                d_hook = gw
+    if chg["changed"]:
+        text = changes.build_change_text(p.get("name", ""), run_id, chg,
+                                         ledger_total, _platform_url())
+        title = "资产变化需确认 · " + (p.get("name") or "")
+    else:
+        text = changes.build_ok_text(p.get("name", ""), run_id,
+                                     len(all_assets), ledger_total)
+        title = "采集完成 · " + (p.get("name") or "")
+    if d_hook or w_hook:
+        ok, err = notify.push_change(d_hook, w_hook, title, text)
+        log.info("项目 [%s] 采集完成推送(%s): %s %s",
+                 p.get("name"), "有变化" if chg["changed"] else "无变化",
+                 "OK" if ok else "FAIL", err)
+    else:
+        log.warning("项目 [%s] 有 %d 条待确认变化, 但没配置任何群机器人",
+                    p.get("name"), chg["pending"])
 
-    return len(all_assets), report
+    return len(all_assets), text

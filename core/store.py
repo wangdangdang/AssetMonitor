@@ -122,6 +122,38 @@ CREATE TABLE IF NOT EXISTS ledger (
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_proj ON ledger(project_id);
 
+-- 待人工确认的变更: 扫描发现"和已确认台账不一样"的资产先落这里,
+-- 人工点确认才写入 ledger。这样没人管的新资产不会每天重复报,
+-- 对比基线也永远是"人确认过的台账", 不是昨天那轮扫描。
+CREATE TABLE IF NOT EXISTS ledger_pending (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    change_type TEXT DEFAULT 'new',   -- new 新发现 / back 恢复上线 / gone 疑似下线
+    asset TEXT NOT NULL,              -- 与 ledger.asset 同一套键
+    atype TEXT DEFAULT '域名',
+    domain TEXT DEFAULT '',
+    ip TEXT DEFAULT '',
+    port INTEGER DEFAULT 0,
+    service TEXT DEFAULT '',
+    banner TEXT DEFAULT '',
+    title TEXT DEFAULT '',
+    category TEXT DEFAULT '',
+    url TEXT DEFAULT '',
+    tech TEXT DEFAULT '',
+    favicon TEXT DEFAULT '',
+    source TEXT DEFAULT '',
+    verified INTEGER DEFAULT 0,
+    status TEXT DEFAULT 'pending',    -- pending 待确认 / confirmed 已纳入 / ignored 已忽略
+    hit_count INTEGER DEFAULT 1,      -- 连续几轮都检测到(用于"每天都在"的提示)
+    first_seen TEXT,                  -- 首次检测到这次变更的时间
+    last_seen TEXT,                   -- 最近一次检测到的时间
+    run_id TEXT DEFAULT '',
+    decided_at TEXT DEFAULT '',
+    decided_by TEXT DEFAULT '',
+    UNIQUE(project_id, change_type, asset)
+);
+CREATE INDEX IF NOT EXISTS idx_pending_proj ON ledger_pending(project_id, status);
+
 -- 基础资产种子池: 备案/FOFA/手工导入捞到的域名和 IP, 是后续所有分析的起点.
 -- 与 ledger(分析结果)分开存, 避免"结果被当成起点反复扫".
 CREATE TABLE IF NOT EXISTS seeds (
@@ -324,6 +356,7 @@ def delete_project(pid: int):
         conn.execute("DELETE FROM results WHERE project_id=?", (pid,))
         conn.execute("DELETE FROM scan_runs WHERE project_id=?", (pid,))
         conn.execute("DELETE FROM ledger WHERE project_id=?", (pid,))
+        conn.execute("DELETE FROM ledger_pending WHERE project_id=?", (pid,))
 
 
 def get_project(pid: int) -> dict | None:
@@ -586,7 +619,9 @@ def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def upsert_ledger(project_id: int, entries: list[dict]) -> dict:
+def upsert_ledger(project_id: int, entries: list[dict],
+                  only_existing: bool = False,
+                  mark_offline: bool = True) -> dict:
     """把本轮资产并入台账, 做存活/未验证/下线三态维护 + 时间留痕.
 
     口径:
@@ -597,19 +632,29 @@ def upsert_ledger(project_id: int, entries: list[dict]) -> dict:
     - unverified 且一直没出现               -> 保持 unverified(从未证实存活, 谈不上下线)
 
     first_seen 只在首次写入; last_seen 每轮刷新; 新上线可据 first_seen 识别.
+
+    only_existing=True 时只刷新台账里已有的资产, 新资产一律不插入 ——
+    新资产要走"待人工确认"(ledger_pending), 确认后才落台账.
+    mark_offline=False 时不再自动把本轮没出现的资产标下线 ——
+    消失也要人工确认, 见 sync_ledger().
     """
     now = _now()
     current = {e["asset"] for e in entries}
     with get_conn() as conn:
+        if only_existing:
+            have = {r["asset"] for r in conn.execute(
+                "SELECT asset FROM ledger WHERE project_id=?", (project_id,))}
+            entries = [e for e in entries if e["asset"] in have]
         # 1. 本轮没出现的存活资产 -> 下线, 记下线时间(已是 offline 的保留原时间)
-        for r in conn.execute(
-                "SELECT id, asset FROM ledger "
-                "WHERE project_id=? AND status='alive' AND COALESCE(manual,0)=0",
-                (project_id,)).fetchall():
-            if r["asset"] not in current:
-                conn.execute(
-                    "UPDATE ledger SET status='offline', offline_at=? WHERE id=?",
-                    (now, r["id"]))
+        if mark_offline:
+            for r in conn.execute(
+                    "SELECT id, asset FROM ledger "
+                    "WHERE project_id=? AND status='alive' AND COALESCE(manual,0)=0",
+                    (project_id,)).fetchall():
+                if r["asset"] not in current:
+                    conn.execute(
+                        "UPDATE ledger SET status='offline', offline_at=? WHERE id=?",
+                        (now, r["id"]))
         # 2. 本轮出现的资产 upsert
         conn.executemany(
             """INSERT INTO ledger
@@ -675,6 +720,240 @@ def upsert_ledger(project_id: int, entries: list[dict]) -> dict:
         offline = cnt(" AND status='offline'")
     log.info("台账更新: 存活 %d, 未验证 %d, 下线 %d", alive, unverified, offline)
     return {"alive": alive, "unverified": unverified, "offline": offline}
+
+
+def _pending_row(project_id: int, e: dict, change_type: str,
+                 run_id: str, now: str) -> dict:
+    """把一条资产(或一行台账)转成 ledger_pending 的插入参数。"""
+    return {
+        "project_id": project_id, "change_type": change_type,
+        "asset": str(e.get("asset") or ""),
+        "atype": str(e.get("atype") or "域名"),
+        "domain": str(e.get("domain") or ""),
+        "ip": str(e.get("ip") or ""),
+        "port": _norm_port(e.get("port")),
+        "service": str(e.get("service") or ""),
+        "banner": str(e.get("banner") or ""),
+        "title": str(e.get("title") or ""),
+        "category": str(e.get("category") or ""),
+        "url": str(e.get("url") or ""),
+        "tech": str(e.get("tech") or ""),
+        "favicon": str(e.get("favicon") or ""),
+        "source": str(e.get("source") or ""),
+        "verified": int(e.get("verified") or 0),
+        "status": "pending", "hit_count": 1,
+        "first_seen": now, "last_seen": now, "run_id": run_id,
+        "decided_at": "", "decided_by": "",
+    }
+
+
+_PENDING_INSERT = """INSERT INTO ledger_pending
+    (project_id, change_type, asset, atype, domain, ip, port, service, banner,
+     title, category, url, tech, favicon, source, verified, status, hit_count,
+     first_seen, last_seen, run_id, decided_at, decided_by)
+    VALUES(:project_id, :change_type, :asset, :atype, :domain, :ip, :port,
+           :service, :banner, :title, :category, :url, :tech, :favicon,
+           :source, :verified, :status, :hit_count, :first_seen, :last_seen,
+           :run_id, :decided_at, :decided_by)
+    ON CONFLICT(project_id, change_type, asset) DO UPDATE SET
+      hit_count=ledger_pending.hit_count+1,
+      last_seen=excluded.last_seen, run_id=excluded.run_id"""
+
+
+def sync_ledger(project_id: int, run_id: str, entries: list[dict]) -> dict:
+    """把本轮扫描结果和「已确认台账」对比, 变化进待确认, 不直接改台账.
+
+    对比基线是 ledger(人工确认过的台账), 不是昨天那轮扫描 ——
+    所以同一批没确认的资产只会报一次(再扫到只刷新 last_seen/hit_count),
+    确认后才进台账, 之后就不再算"新增"。
+
+    返回本轮**第一次**出现的变更(fresh_*), 推送只报这些; 重复检测到的
+    老变更不重复报。所有变更都落 ledger_pending 供前端人工处理。
+    """
+    now = _now()
+    entries = list(entries or [])
+    present = {str(e.get("asset") or ""): e for e in entries if e.get("asset")}
+
+    # 台账里已有的资产: 刷新字段/最近扫描时间; 新资产这里不插(走待确认)
+    upsert_ledger(project_id, entries, only_existing=True, mark_offline=False)
+
+    fresh_new: list[dict] = []
+    fresh_back: list[dict] = []
+    fresh_gone: list[dict] = []
+    with get_conn() as conn:
+        led = {r["asset"]: dict(r) for r in conn.execute(
+            "SELECT asset, atype, domain, ip, port, service, banner, title,"
+            " category, url, tech, favicon, source, verified, status"
+            " FROM ledger WHERE project_id=?", (project_id,))}
+        pend = {(r["change_type"], r["asset"]): dict(r) for r in conn.execute(
+            "SELECT id, change_type, asset, status FROM ledger_pending"
+            " WHERE project_id=?", (project_id,))}
+
+        def add(e: dict, ctype: str):
+            conn.execute(_PENDING_INSERT, _pending_row(
+                project_id, e, ctype, run_id, now))
+
+        # 1) 本轮出现、台账里没有 -> 新资产待确认
+        for asset, e in present.items():
+            row = led.get(asset)
+            if row is None:
+                key = ("new", asset)
+                if key in pend:
+                    if pend[key]["status"] == "pending":
+                        conn.execute(
+                            "UPDATE ledger_pending SET hit_count=hit_count+1,"
+                            " last_seen=?, run_id=? WHERE id=?",
+                            (now, run_id, pend[key]["id"]))
+                else:
+                    add(e, "new")
+                    fresh_new.append(e)
+                continue
+            # 2) 台账里标了下线、这次又出现 -> 恢复上线待确认
+            if row["status"] == "offline":
+                conn.execute(
+                    "UPDATE ledger SET status=?, offline_at=''"
+                    " WHERE project_id=? AND asset=?",
+                    ("alive" if int(row.get("verified") or 0) else "unverified",
+                     project_id, asset))
+                conn.execute(
+                    "DELETE FROM ledger_pending WHERE project_id=?"
+                    " AND change_type='gone' AND asset=? AND status='pending'",
+                    (project_id, asset))
+                key = ("back", asset)
+                if key in pend:
+                    if pend[key]["status"] == "pending":
+                        conn.execute(
+                            "UPDATE ledger_pending SET hit_count=hit_count+1,"
+                            " last_seen=?, run_id=? WHERE id=?",
+                            (now, run_id, pend[key]["id"]))
+                else:
+                    add(e, "back")
+                    fresh_back.append(e)
+
+        # 3) 台账里存活、本轮完全没出现 -> 疑似下线待确认(不自动标下线)
+        for asset, row in led.items():
+            if asset in present or row["status"] != "alive":
+                continue
+            key = ("gone", asset)
+            if key in pend:
+                if pend[key]["status"] == "pending":
+                    conn.execute(
+                        "UPDATE ledger_pending SET hit_count=hit_count+1,"
+                        " last_seen=?, run_id=? WHERE id=?",
+                        (now, run_id, pend[key]["id"]))
+            else:
+                add(row, "gone")
+                fresh_gone.append(row)
+
+        n_pending = conn.execute(
+            "SELECT COUNT(*) c FROM ledger_pending"
+            " WHERE project_id=? AND status='pending'",
+            (project_id,)).fetchone()["c"]
+
+    log.info("台账同步: 新资产 %d, 恢复上线 %d, 疑似下线 %d; 待确认累计 %d",
+             len(fresh_new), len(fresh_back), len(fresh_gone), n_pending)
+    return {"fresh_new": fresh_new, "fresh_back": fresh_back,
+            "fresh_gone": fresh_gone, "pending": n_pending,
+            "changed": bool(fresh_new or fresh_back or fresh_gone)}
+
+
+def pending_stats(project_id: int) -> dict:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT change_type, status, COUNT(*) c FROM ledger_pending"
+            " WHERE project_id=? GROUP BY change_type, status",
+            (project_id,)).fetchall()
+    out = {"pending": 0, "new": 0, "gone": 0, "back": 0,
+           "confirmed": 0, "ignored": 0}
+    for r in rows:
+        out[r["status"]] = out.get(r["status"], 0) + r["c"]
+        if r["status"] == "pending":
+            out[r["change_type"]] = out.get(r["change_type"], 0) + r["c"]
+    return out
+
+
+def list_pending(project_id: int, status: str = "pending",
+                 change_type: str = "", limit: int = 1000) -> dict:
+    """待确认变更列表. status='' 表示不限(已确认/已忽略也看)."""
+    where = ["project_id=?"]
+    args: list = [project_id]
+    if status:
+        where.append("status=?")
+        args.append(status)
+    if change_type:
+        where.append("change_type=?")
+        args.append(change_type)
+    cond = " AND ".join(where)
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM ledger_pending WHERE %s"
+            " ORDER BY CASE change_type WHEN 'new' THEN 0 WHEN 'back' THEN 1"
+            " ELSE 2 END, id DESC LIMIT ?" % cond, args + [limit])]
+    return {"rows": rows, "total": len(rows), "stats": pending_stats(project_id)}
+
+
+def decide_pending(project_id: int, ids: list, action: str,
+                   user: str = "") -> dict:
+    """人工确认 / 忽略待确认变更.
+
+    confirm: new/back -> 写入台账; gone -> 台账标下线
+    ignore : 只标记忽略(下次扫到不再重复报)
+    ids 为空表示处理当前所有 pending.
+    """
+    if action not in ("confirm", "ignore"):
+        return {"error": "action 只能是 confirm / ignore"}
+    ids = [int(x) for x in (ids or []) if str(x).strip().isdigit()]
+    now = _now()
+    n = 0
+    with get_conn() as conn:
+        q = "SELECT * FROM ledger_pending WHERE project_id=? AND status='pending'"
+        args: list = [project_id]
+        if ids:
+            q += " AND id IN (%s)" % ",".join("?" * len(ids))
+            args += ids
+        rows = [dict(r) for r in conn.execute(q, args)]
+        for r in rows:
+            if action == "confirm":
+                if r["change_type"] == "gone":
+                    conn.execute(
+                        "UPDATE ledger SET status='offline', offline_at=?"
+                        " WHERE project_id=? AND asset=?",
+                        (now, project_id, r["asset"]))
+                else:
+                    row = dict(r)
+                    row.update({
+                        "now": now,
+                        "status": "alive" if int(r.get("verified") or 0) else "unverified",
+                        "offline_at": "",
+                        "manual": 0,
+                    })
+                    conn.execute(
+                        """INSERT INTO ledger
+                           (project_id, atype, asset, domain, source, title, ip,
+                            port, service, banner, category, url, tech, favicon,
+                            verified, ownership, status, first_seen, last_seen,
+                            offline_at, manual)
+                           VALUES(:project_id, :atype, :asset, :domain, :source,
+                                  :title, :ip, :port, :service, :banner,
+                                  :category, :url, :tech, :favicon, :verified,
+                                  'confirmed', :status, :first_seen, :now,
+                                  :offline_at, 0)
+                           ON CONFLICT(project_id, asset) DO UPDATE SET
+                             status=excluded.status, verified=excluded.verified,
+                             ownership='confirmed',
+                             last_seen=excluded.last_seen,
+                             offline_at=CASE WHEN excluded.status='alive'
+                                             THEN '' ELSE ledger.offline_at END""",
+                        row)
+            conn.execute(
+                "UPDATE ledger_pending SET status=?, decided_at=?, decided_by=?"
+                " WHERE id=?",
+                ("confirmed" if action == "confirm" else "ignored",
+                 now, user, r["id"]))
+            n += 1
+    log.info("待确认变更: %s %d 条(项目 %d, 操作人 %s)",
+             "确认纳入" if action == "confirm" else "忽略", n, project_id, user or "-")
+    return {"ok": True, "n": n, "stats": pending_stats(project_id)}
 
 
 def list_ledger(project_id: int, q: str = "", source: str = "",
@@ -781,8 +1060,11 @@ def ledger_stats(project_id: int) -> dict:
             "c_asset": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND atype='C段'"),
             "other": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND (category='' OR category='other')"),
             "c_segment": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND origin='c_segment' AND (ownership IS NULL OR ownership!='excluded')"),
-            "pending": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND ownership='pending'"),
             "confirmed": one("SELECT COUNT(*) c FROM ledger WHERE project_id=? AND ownership='confirmed'"),
+            # 待人工确认的变更(新发现 / 疑似下线 / 恢复上线), 不计入台账总数
+            "pending": one("SELECT COUNT(*) c FROM ledger_pending WHERE project_id=? AND status='pending'"),
+            "pending_new": one("SELECT COUNT(*) c FROM ledger_pending WHERE project_id=? AND status='pending' AND change_type='new'"),
+            "pending_gone": one("SELECT COUNT(*) c FROM ledger_pending WHERE project_id=? AND status='pending' AND change_type='gone'"),
         }
 
 

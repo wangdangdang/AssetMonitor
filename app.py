@@ -603,6 +603,20 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._json(recheck.get_status(pid))
 
+            # 待人工确认的资产变化: 新发现 / 疑似下线 / 恢复上线
+            elif path.startswith("/api/pending/"):
+                m = re.fullmatch(r"/api/pending/(\d+)", path)
+                if not m:
+                    self._json({"error": "bad path"}, 400)
+                    return
+                pid = int(m.group(1))
+                if not self._check_project(pid):
+                    return
+                self._json(store.list_pending(
+                    pid,
+                    status=qs.get("status", ["pending"])[0],
+                    change_type=qs.get("type", [""])[0]))
+
             # 资产台账: 带筛选
             elif self._pid() is not None and path.startswith("/api/ledger/"):
                 pid = self._pid()
@@ -915,6 +929,23 @@ class Handler(BaseHTTPRequestHandler):
                                 "error": st.get("error") or "该项目正在探测中，请稍候"}, 400)
                     return
                 self._json({"started": True, "scope": scope})
+                return
+
+            # 人工确认/忽略待确认的资产变化
+            m_pend = re.fullmatch(r"/api/pending/(\d+)",
+                                  urllib.parse.urlparse(self.path).path)
+            if m_pend:
+                pid_p = int(m_pend.group(1))
+                if not self._check_project(pid_p):
+                    return
+                body = self._body()
+                ids = body.get("ids")
+                if ids == "all" or ids is None:
+                    ids = []
+                u = self._current_user()
+                self._json(store.decide_pending(
+                    pid_p, ids, str(body.get("action") or ""),
+                    user=(u or {}).get("username", "")))
                 return
 
             # 手工新增资产到台账
@@ -1302,10 +1333,24 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         self._json({"error": "未知操作"}, 400)
 
+            elif self._route(r"/api/settings/test_notify"):
+                body = self._body()
+                kind = str(body.get("kind") or "dingtalk")
+                hook = str(body.get("webhook") or "").strip()
+                text = ("### ⚠️ 资产变化提醒 · 测试\n\n"
+                        "如果你看到这条消息，说明机器人配置正确。\n\n"
+                        "之后每轮采集结束，只要和**已确认台账**对不上"
+                        "（新资产 / 疑似下线），就会发这类消息，"
+                        "并提示需要人工确认。")
+                ok, err = notify.push_markdown(kind, hook,
+                                               "资产变化提醒 · 测试", text)
+                self._json({"ok": ok, "error": err})
+
             elif self._route(r"/api/settings"):
                 body = self._body()
                 for k, v in body.items():
-                    if k in ("fofa_email", "fofa_key", "shodan_key"):
+                    if k in ("fofa_email", "fofa_key", "shodan_key",
+                             "notify_kind", "notify_webhook", "public_url"):
                         store.set_setting(k, str(v))
                 # 认证开关仅管理员可改
                 if "auth_enabled" in body:
@@ -1700,6 +1745,9 @@ label{display:block;font-size:11.5px;color:var(--dim);margin-bottom:4px}
 .projtabs .pj-name{font-size:11px;color:var(--dim);padding:9px 10px 9px 2px;white-space:nowrap;display:flex;align-items:center}
 .projtabs .tabcfg{margin-left:auto;background:none;border:none;color:var(--muted);font-size:12px;padding:9px 4px;cursor:pointer;white-space:nowrap}
 .projtabs .tabcfg:hover{color:#cfe3ff}
+.projtabs .tab-badge{display:inline-block;min-width:16px;padding:0 4px;margin-left:2px;
+  border-radius:8px;background:var(--amber);color:#1b1300;font-size:10.5px;line-height:15px;
+  text-align:center;font-weight:600}
 /* ---- 工作流状态条: 输入 -> 执行 -> 结果 ---- */
 .flow{display:flex;align-items:stretch;gap:0;margin-bottom:14px;border:1px solid var(--line);
   border-radius:9px;background:var(--panel);overflow:hidden;font-size:12px}
@@ -1764,6 +1812,17 @@ table.tbl-daily td.td-title{white-space:normal}
 .st.unv{color:var(--amber);border:1px solid var(--amber)}
 .st.off{color:var(--dim);border:1px solid var(--line)}
 .st-note{display:block;font-style:normal;font-size:10.5px;color:var(--dim);margin-top:2px}
+/* 待确认变更表 */
+table.tbl-pend{width:100%}
+table.tbl-pend td{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+table.tbl-pend td.td-title{white-space:normal}
+td.td-chk{text-align:center}
+.chg{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px;border:1px solid var(--line)}
+.chg.new{color:var(--amber);border-color:var(--amber)}
+.chg.gone{color:var(--dim);border-color:var(--line)}
+.chg.back{color:var(--blue);border-color:var(--blue)}
+button.pbtn{padding:2px 8px;font-size:11px;border-radius:5px}
+button.pbtn.ok{color:var(--green);border-color:var(--green)}
 /* ---- 页内标签(手动查询 / 定时监测) ---- */
 .icptabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:16px}.icptabs button{background:none;border:none;border-bottom:2px solid transparent;color:var(--muted);
   padding:8px 14px;font-size:13px;cursor:pointer;border-radius:0}
@@ -1912,10 +1971,10 @@ function renderSide(){
 }
 /* ---------- 视图分类 ---------- */
 // 项目级视图:必须挂在某个项目下, 在顶部项目标签栏里切换
-const PROJECT_VIEWS = ['ledger','daily','dns','tasks','seeds','icp'];
-const VIEW_LABEL = {ledger:'资产台账', daily:'每日台账', dns:'解析记录', tasks:'收集任务', seeds:'基础资产', icp:'备案查询'};
-const VIEW_ICON  = {ledger:'◈', daily:'◷', dns:'◎', tasks:'⟳', seeds:'◉', icp:'▣'};
-const PROJ_TABS  = [['ledger','资产台账'],['daily','每日台账'],['dns','解析记录'],['tasks','收集任务'],['seeds','基础资产'],['icp','备案查询']];
+const PROJECT_VIEWS = ['ledger','pending','daily','dns','tasks','seeds','icp'];
+const VIEW_LABEL = {ledger:'资产台账', pending:'待确认变更', daily:'每日台账', dns:'解析记录', tasks:'收集任务', seeds:'基础资产', icp:'备案查询'};
+const VIEW_ICON  = {ledger:'◈', pending:'⚑', daily:'◷', dns:'◎', tasks:'⟳', seeds:'◉', icp:'▣'};
+const PROJ_TABS  = [['ledger','资产台账'],['pending','待确认'],['daily','每日台账'],['dns','解析记录'],['tasks','收集任务'],['seeds','基础资产'],['icp','备案查询']];
 
 function selectProject(id){
   S.pid = id; localStorage.setItem('am_pid', id);
@@ -1942,9 +2001,13 @@ function renderProjTabs(){
   if(!PROJECT_VIEWS.includes(S.view) || !S.pid){ hidden(el); el.innerHTML=''; return; }
   const p = cur();
   show(el);
+  const pendN = p && p.stats ? (p.stats.pending||0) : 0;
   el.innerHTML = `<span class="pj-name">${p?'▸ '+esc(p.name):'▸ 项目'}</span>`
-    + PROJ_TABS.map(([v,label])=>`<button class="${v===S.view?'on':''}"
-        onclick="switchProjView('${v}')">${VIEW_ICON[v]} ${label}</button>`).join('')
+    + PROJ_TABS.map(([v,label])=>{
+        const badge = (v==='pending' && pendN) ? ` <b class="tab-badge">${pendN}</b>` : '';
+        return `<button class="${v===S.view?'on':''}"
+        onclick="switchProjView('${v}')">${VIEW_ICON[v]} ${label}${badge}</button>`;
+      }).join('')
     + `<button class="tabcfg" onclick="openForm(${S.pid})" title="改目标 / 端口 / 收集阶段 / 自动监测">⚙ 项目配置</button>`;
 }
 
@@ -2198,7 +2261,11 @@ async function loadLedger(){
     <td class="mono" title="首次发现 ${esc(r.first_seen||'-')}${r.offline_at?' / 下线于 '+esc(r.offline_at):''}">${esc((r.last_seen||'').slice(5,16)||'-')}</td>
     <td><div style="display:flex;gap:3px;align-items:center;white-space:nowrap">${acts.join('')}</div></td>
   </tr>`;}).join('');
-  document.getElementById('content').innerHTML = flow + `<div class="panel">
+  const pendN = (d.stats && d.stats.pending) || 0;
+  const pendBar = pendN ? `<div class="panel" style="padding:10px 14px;margin-bottom:12px;border-color:var(--amber)">
+    <span style="color:var(--amber)">⚑ 有 <b>${pendN}</b> 条资产变化（新发现 / 疑似下线）还没确认，确认后才进这份台账。</span>
+    <button class="primary" style="margin-left:12px" onclick="switchProjView('pending')">去处理</button></div>` : '';
+  document.getElementById('content').innerHTML = pendBar + flow + `<div class="panel">
     <div class="phead"><span>资产台账 · 共 ${d.total} 条${d.total>d.rows.length?'（显示前 '+d.rows.length+' 条）':''}</span>
       <span style="display:flex;gap:8px;align-items:center">
         <button onclick="startRecheck()" title="对现有资产重新做一次 TCP 探活 / DNS 解析，只更新存活状态">⟳ 重新探测存活</button>
@@ -2300,6 +2367,101 @@ async function loadDaily(){
       <th>IP:端口</th><th>当天状态</th><th>首次发现</th>
     </tr></thead><tbody>${body}</tbody></table></div>
   </div>`;
+}
+
+/* ---------- 视图: 待确认变更(扫描变化, 人工确认才进台账) ---------- */
+let PEND_SEL = new Set();
+const CHG_LABEL = {new:'新发现', back:'恢复上线', gone:'疑似下线'};
+
+async function loadPending(){
+  if(!S.pid){ document.getElementById('content').innerHTML = '<div class="empty">请先在左侧选择一个项目</div>'; return; }
+  hidden(document.getElementById('filters'));
+  hidden(document.getElementById('chips'));
+  const d = await api(`/api/pending/${S.pid}`);
+  const rows = d.rows||[], st = d.stats||{};
+  PEND_SEL = new Set();
+  if(!rows.length){
+    document.getElementById('content').innerHTML = `<div class="panel"><div class="empty">
+      <b>没有待确认的资产变化。</b><br><br>
+      扫描结果和「已确认台账」一致时，这里就是空的。<br>
+      点右上「开始收集」跑一轮，有新资产或资产消失时才会出现在这里，同时推送到群里。</div></div>`;
+    return;
+  }
+  const body = rows.map(r=>{
+    const gone = r.change_type==='gone';
+    const tag = `<span class="chg ${r.change_type}">${CHG_LABEL[r.change_type]||r.change_type}</span>`;
+    const st2 = gone
+      ? '<span class="st off">疑似下线</span>'
+      : (r.verified
+         ? '<span class="st on">已实测</span>'
+         : '<span class="st unv">第三方未实测</span>');
+    return `<tr>
+      <td class="td-chk"><input type="checkbox" data-id="${r.id}" onclick="pendPick(this)"></td>
+      <td>${tag}${r.hit_count>1?`<i class="st-note" title="连续 ${r.hit_count} 轮都检测到">×${r.hit_count}</i>`:''}</td>
+      <td class="td-asset" title="${esc(r.asset)}">${esc(r.asset)}${r.domain&&r.domain!==r.asset?`<i class="sub2">归属 ${esc(r.domain)}</i>`:''}</td>
+      <td class="td-title">${esc(r.title||'-')}${r.url?`<i title="${esc(r.url)}">${esc(r.url)}</i>`:''}</td>
+      <td class="mono">${esc(r.ip||'-')}${r.port?':'+r.port:''}</td>
+      <td>${st2}</td>
+      <td class="mono">${esc((r.first_seen||'').slice(0,16)||'-')}</td>
+      <td style="white-space:nowrap">
+        <button class="pbtn ok" onclick="pendAct('confirm',[${r.id}])">确认纳入</button>
+        <button class="pbtn" onclick="pendAct('ignore',[${r.id}])">忽略</button>
+      </td>
+    </tr>`;}).join('');
+  document.getElementById('content').innerHTML = `
+  <div class="panel" style="padding:14px 16px;margin-bottom:12px">
+    <div class="phead" style="margin-bottom:8px">
+      <span>待确认变更 ·
+        <b style="color:var(--amber)">${st.pending||0}</b> 条
+        <span style="color:var(--muted);font-weight:400;margin-left:8px">
+          新发现 ${st.new||0} · 疑似下线 ${st.gone||0}${st.back?` · 恢复上线 ${st.back}`:''}
+        </span></span>
+      <span style="display:flex;gap:8px;align-items:center">
+        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:5px;cursor:pointer">
+          <input type="checkbox" id="pAll" style="width:auto;margin:0" onclick="pendPickAll(this)"> 全选</label>
+        <button class="primary" onclick="pendAct('confirm','sel')">确认纳入所选</button>
+        <button onclick="pendAct('ignore','sel')">忽略所选</button>
+        <button onclick="pendAct('confirm','all')">全部确认纳入</button>
+      </span>
+    </div>
+    <div class="hint">
+      扫描结果没有直接写台账，而是先落在这里：<b>资产发生变化，需要人工确认后才纳入台账</b>。<br>
+      对比基线是<b>人工确认过的台账</b>，不是昨天那轮扫描 —— 所以没处理的同一条变化只提醒一次，
+      不会每天重复报。确认「新发现」→ 写进资产台账；确认「疑似下线」→ 台账标下线；
+      忽略 → 之后扫到也不再提醒。
+    </div>
+  </div>
+  <div class="panel">
+    <table class="tbl-pend"><thead><tr>
+      <th style="width:34px"></th><th style="width:88px">变化</th><th>资产</th>
+      <th>标题 / 地址</th><th style="width:150px">IP:端口</th>
+      <th style="width:100px">证据</th><th style="width:130px">首次检测</th>
+      <th style="width:150px">处理</th>
+    </tr></thead><tbody>${body}</tbody></table>
+  </div>`;
+}
+
+function pendPick(el){
+  const id = +el.dataset.id;
+  if(el.checked) PEND_SEL.add(id); else PEND_SEL.delete(id);
+}
+function pendPickAll(el){
+  PEND_SEL = new Set();
+  document.querySelectorAll('.tbl-pend input[data-id]').forEach(c=>{
+    c.checked = el.checked;
+    if(el.checked) PEND_SEL.add(+c.dataset.id);
+  });
+}
+async function pendAct(action, ids){
+  if(ids==='sel') ids = Array.from(PEND_SEL);
+  if(ids==='all') ids = 'all';
+  if(!ids.length) return alert('请先勾选要处理的条目');
+  const n = action==='confirm' ? '确认纳入' : '忽略';
+  if(!confirm(`确定${n} ${ids==='all'?'全部':ids.length+' 条'}？`)) return;
+  const r = await post(`/api/pending/${S.pid}`, {action, ids});
+  if(r.error) return alert(r.error);
+  await loadPending();
+  refresh();
 }
 
 /* ---------- 视图: 基础资产(种子池) ---------- */
@@ -2842,6 +3004,26 @@ async function viewSettings(){
     </div>
     <div id="fofa_test" class="testbox"></div>
   </div>
+  <div class="panel" style="padding:18px;margin-bottom:14px">
+    <h2 style="font-size:14px;font-weight:500;margin-bottom:14px">全局群机器人 <span style="font-size:11.5px;color:var(--dim);font-weight:400">· 资产变化提醒的默认通道</span></h2>
+    <div class="grid2">
+      <div><label>机器人类型</label><select id="s_notifykind">
+        <option value="dingtalk" ${s.notify_kind!=='wecom'?'selected':''}>钉钉</option>
+        <option value="wecom" ${s.notify_kind==='wecom'?'selected':''}>企业微信</option>
+      </select></div>
+      <div><label>Webhook 地址</label><input id="s_notifyhook" value="${esc(s.notify_webhook||'')}" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."></div>
+      <div style="grid-column:1/-1"><label>平台访问地址（推送里给的处理入口，可空）</label>
+        <input id="s_publicurl" value="${esc(s.public_url||'')}" placeholder="http://103.242.12.203:8765/am-xxxxxxxx"></div>
+    </div>
+    <div class="hint">扫描结束后，如果本轮和<b>人工确认过的台账</b>对不上（有新资产 / 疑似下线 / 恢复上线），
+      就把变化发到这个机器人，并提示<b>需人工确认</b>。项目里单独填了 Webhook 的，优先用项目自己的。<br>
+      同一个变化只提醒一次，确认或忽略之后不再重复报。</div>
+    <div class="mfoot">
+      <button onclick="testNotify()">发送测试消息</button>
+      <button class="primary" onclick="saveNotify()">保存推送配置</button>
+    </div>
+    <div id="notify_test" class="testbox"></div>
+  </div>
   ${ME.is_admin ? `
   <div class="panel" style="padding:18px;margin-bottom:14px">
     <h2 style="font-size:14px;font-weight:500;margin-bottom:14px">用户管理 <span style="font-size:11.5px;color:var(--dim);font-weight:400">· 项目按用户隔离，普通用户只能看到自己的项目</span></h2>
@@ -2935,6 +3117,7 @@ async function refresh(){
   else if(S.view==='seeds') loadSeeds();
   else if(S.view==='dns') loadDns();
   else if(S.view==='ledger') loadLedger();
+  else if(S.view==='pending') loadPending();
   else if(S.view==='daily') loadDaily();
   else if(S.view==='tasks') viewTasks();
   else viewSettings();
@@ -2957,12 +3140,15 @@ function openHelp(){
       <div class="harrow">→</div>
       <div class="hstep"><b>② 开始收集</b><span>收集任务</span><i>先看预检，再跑</i></div>
       <div class="harrow">→</div>
-      <div class="hstep"><b>③ 看结果</b><span>资产台账 / 每日台账</span><i>跨轮累计 + 按天回看</i></div>
+      <div class="hstep"><b>③ 人工确认</b><span>待确认</span><i>确认后才进台账</i></div>
+      <div class="harrow">→</div>
+      <div class="hstep"><b>④ 看结果</b><span>资产台账 / 每日台账</span><i>跨轮累计 + 按天回看</i></div>
     </div>
-    <h3 class="htitle">五个概念，别混</h3>
+    <h3 class="htitle">六个概念，别混</h3>
     ${box('基础资产（种子池）', '你要查的<b>清单</b>，不是资产。', '来自 ICP 备案、FOFA、手工粘贴。只是分析起点，本身不计入资产数。')}
-    ${box('收集任务', '每点一次「开始收集」= 一条任务记录。', '记录这轮跑了多久、扫到多少、和上一轮比增删了什么。删任务不会删资产。')}
-    ${box('资产台账', '<b>探测结果</b>，跨轮累计。', '本地端口/Web 探测确认过的才算「存活」；FOFA、备案带回来没探活的记「待验证」；曾经有现在没了标「下线」。')}
+    ${box('收集任务', '每点一次「开始收集」= 一条任务记录。', '记录这轮跑了多久、扫到多少、和已确认台账比多了/少了什么。删任务不会删资产。')}
+    ${box('待确认', '本轮和<b>已确认台账</b>对不上的变化，先放这里。', '新资产 / 疑似下线 / 恢复上线都要人工点确认才落台账；同一个变化只提醒一次，不会每天报。确认后的台账才是下一轮的对比基线。')}
+    ${box('资产台账', '<b>人工确认过</b>的探测结果，跨轮累计。', '本地端口/Web 探测确认过的才算「存活」；FOFA、备案带回来没探活的记「待验证」；确认下线的标「下线」。')}
     ${box('每日台账', '一天一条快照，看的是<b>那天还活着</b>的资产。', '不是那天扫出来的条数。日期条上 +N 是当天新增，「此后消失」是这天之后没再扫到。日更项目直接当日报用。')}
     ${box('解析记录', '域名的 DNS 记录（A / CNAME / MX…），和上一轮比增减。', '它证明域名指向哪，不是资产清单；一台 IP 上可能挂很多域名。')}
     <h3 class="htitle">几条规则</h3>
@@ -3084,11 +3270,11 @@ function openAssetForm(id){
     <div class="grid2">
       <div style="grid-column:1/-1"><label>资产标识 *（域名 / IP:端口 / C段）</label>
         ${row ? `<input id="a_asset" value="${val('asset')}" disabled>`
-              : `<input id="a_asset" placeholder="例: www.example.com、192.0.2.10:8080、10.0.0.0/24">`}</div>
+              : `<input id="a_asset" placeholder="例: identity.hebeitour.com.cn、121.29.50.21:8080、10.0.0.0/24">`}</div>
       <div><label>服务分类</label><select id="a_cat"><option value="">未分类</option>${svcOpts}</select></div>
       <div><label>资产分类</label><select id="a_atype">${atOpts}</select></div>
       <div><label>状态（标签可随时改）</label><select id="a_status">${stOpts}</select></div>
-      <div><label>业务标题 / 备注</label><input id="a_title" value="${val('title')}" placeholder="例: 官网小程序后台"></div>
+      <div><label>业务标题 / 备注</label><input id="a_title" value="${val('title')}" placeholder="例: 乐游冀小程序后台"></div>
       <div><label>归属主域名</label><input id="a_domain" value="${val('domain')}"></div>
       <div><label>IP</label><input id="a_ip" value="${val('ip')}"></div>
       <div><label>端口</label><input id="a_port" value="${row&&row.port?row.port:''}" placeholder="留空则自动提取"></div>
@@ -3200,6 +3386,24 @@ async function testFofa(){
 async function saveSettings(){
   await post('/api/settings', {fofa_email:s_email.value, fofa_key:s_key.value, shodan_key:s_shodan.value});
   alert('已保存');
+}
+async function saveNotify(){
+  const kind = document.getElementById('s_notifykind').value;
+  const hook = document.getElementById('s_notifyhook').value.trim();
+  const url = document.getElementById('s_publicurl').value.trim();
+  await post('/api/settings', {notify_kind:kind, notify_webhook:hook, public_url:url});
+  alert('推送配置已保存');
+}
+async function testNotify(){
+  const kind = document.getElementById('s_notifykind').value;
+  const hook = document.getElementById('s_notifyhook').value.trim();
+  const box = document.getElementById('notify_test');
+  if(!hook) return alert('请先填写 Webhook 地址');
+  box.className = 'testbox'; box.innerHTML = '发送中…';
+  const r = await post('/api/settings/test_notify', {kind, webhook:hook});
+  box.className = 'testbox ' + (r.ok?'ok':'bad');
+  box.innerHTML = r.ok ? '✓ 已发送，去群里看看有没有收到'
+                       : '✗ 发送失败：' + esc(r.error||'未知错误');
 }
 async function saveProjectCfg(){
   await post(`/api/projects/${S.pid}`, {company:p_company.value, icp_number:p_icp.value,
@@ -3361,7 +3565,7 @@ async function openForm(id){
       <div><label>项目名称 *</label><input id="f_name" value="${esc(p.name)}"></div>
       <div><label>公司名（ICP 反查用）</label><input id="f_company" value="${esc(p.company)}"></div>
       <div><label>证书组织名（cert.subject.org= 查询用）</label>
-        <input id="f_certorg" value="${esc(p.cert_org||'')}" placeholder="例：某省文化和旅游厅"></div>
+        <input id="f_certorg" value="${esc(p.cert_org||'')}" placeholder="例：河北省文化和旅游厅"></div>
       <div><label>备案号（建议填，icp= 精确查询用）</label><input id="f_icp" value="${esc(p.icp_number)}"></div>
       <div><label>主域名（逗号分隔）</label><input id="f_domains" value="${esc(p.domains)}"></div>
       <div><label>C 段（逗号分隔）</label><input id="f_cidrs" value="${esc(p.cidrs)}"></div>
@@ -3386,7 +3590,8 @@ async function openForm(id){
           <input id="f_ding" style="flex:1" placeholder="钉钉机器人 Webhook" value="${esc(p.dingtalk_webhook)}">
           <input id="f_wecom" style="flex:1" placeholder="企业微信机器人 Webhook" value="${esc(p.wecom_webhook)}">
         </div>
-        <div class="hint">每轮扫描结束后，自动把和上一轮的资产差异（新增 / 减少）发到对应群。第一次扫没有对比基线，不会推送；地址别外泄，谁拿到都能往你群里发消息。</div>
+        <div class="hint">每轮采集结束后，只要结果和<b>已确认台账</b>对不上（新资产 / 疑似下线），就把变化发到群里，并提示需要人工确认；
+          留空则用「设置」里的全局机器人。同一个变化只提醒一次，确认或忽略后不再重复报。地址别外泄，谁拿到都能往你群里发消息。</div>
       </div>
       <div style="grid-column:1/-1;margin-top:4px"><label>收集阶段（关掉的阶段本轮直接跳过）</label>
         <div class="stagegrid">${stageBoxes('f', parseStagesRaw(p.stages))}</div></div>
@@ -3481,6 +3686,7 @@ function render(){
   else if(S.view==='seeds') loadSeeds();
   else if(S.view==='dns') loadDns();
   else if(S.view==='ledger') loadLedger();
+  else if(S.view==='pending') loadPending();
   else if(S.view==='daily') loadDaily();
   else if(S.view==='tasks') viewTasks();
   else if(S.view==='icp') viewIcp();
@@ -3490,7 +3696,7 @@ function render(){
 }
 function router(){
   const v = (location.hash||'#overview').replace('#','');
-  S.view = ['overview','seeds','ledger','daily','dns','tasks','icp','settings'].includes(v) ? v : 'overview';
+  S.view = ['overview','seeds','ledger','pending','daily','dns','tasks','icp','settings'].includes(v) ? v : 'overview';
   render();
 }
 document.querySelectorAll('#nav a').forEach(a=>a.onclick=()=>{ location.hash = a.dataset.view; });

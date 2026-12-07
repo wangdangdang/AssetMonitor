@@ -67,3 +67,34 @@ def push_markdown(kind: str, webhook: str, title: str, text: str) -> tuple[bool,
 def notify_all(cfg: dict, text: str):
     push_dingtalk(cfg.get("dingtalk_webhook", ""), text)
     push_wecom(cfg.get("wecom_webhook", ""), text)
+
+
+def clip_bytes(text: str, limit: int = 3500) -> str:
+    """按**字节**截断。企微 markdown 上限 4096 字节, 中文一个字 3 字节,
+    按字符数截断会直接超限报 40058, 消息发不出去。"""
+    b = (text or "").encode("utf-8")
+    if len(b) <= limit:
+        return text
+    return (b[:max(0, limit - 80)].decode("utf-8", "ignore")
+            + "\n\n…内容过长已截断，请到平台查看")
+
+
+def push_change(dingtalk_webhook: str, wecom_webhook: str,
+                title: str, text: str) -> tuple[bool, str]:
+    """资产变化提醒: 哪个通道配了就发哪个, 都配就都发。
+
+    返回 (是否至少发成功一个, 错误说明)。
+    """
+    hooks = [("dingtalk", (dingtalk_webhook or "").strip()),
+             ("wecom", (wecom_webhook or "").strip())]
+    hooks = [(k, h) for k, h in hooks if h]
+    if not hooks:
+        return False, "未配置通知 Webhook"
+    ok_any, errs = False, []
+    for kind, hook in hooks:
+        ok, err = push_markdown(kind, hook, title, clip_bytes(text, 3500))
+        ok_any = ok_any or ok
+        if not ok:
+            errs.append("%s: %s" % (kind, err))
+        log.info("资产变化推送(%s): %s %s", kind, "OK" if ok else "FAIL", err)
+    return ok_any, "；".join(errs)
