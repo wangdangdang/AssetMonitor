@@ -45,12 +45,21 @@ def _markdown_payload(kind: str, title: str, text: str) -> dict | None:
     return None
 
 
+def _adapt(kind: str, text: str) -> str:
+    """按平台做小适配。企微 markdown 不认 `---` 水平线, 会原样显示成三个横线。"""
+    if kind == "wecom":
+        keep = [ln for ln in text.split("\n")
+                if ln.strip() not in ("---", "***", "___")]
+        return "\n".join(keep)
+    return text
+
+
 def push_markdown(kind: str, webhook: str, title: str, text: str) -> tuple[bool, str]:
     """按平台推送 markdown 消息。返回 (是否成功, 错误说明)。"""
     url = (webhook or "").strip()
     if not url:
         return False, "未填写 Webhook 地址"
-    payload = _markdown_payload(kind, title, text)
+    payload = _markdown_payload(kind, title, _adapt(kind, text))
     if payload is None:
         return False, "推送平台不支持: %s" % kind
     try:
