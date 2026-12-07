@@ -664,6 +664,32 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(store.list_dns_view(
                     int(m.group(1)), q=qs.get("q", [""])[0]))
 
+            # 每日台账: 按天看「那天在册」的资产快照
+            elif path.startswith("/api/daily/"):
+                m = re.fullmatch(r"/api/daily/(\d+)", path)
+                if not m:
+                    self._json({"error": "bad path"}, 400)
+                    return
+                pid = int(m.group(1))
+                if not self._check_project(pid):
+                    return
+                idx = store.ledger_daily_index(pid)
+                date = qs.get("date", [""])[0].strip()
+                only_new = qs.get("only_new", ["0"])[0] in ("1", "true")
+                if not date:
+                    # 默认落在「最近一次真正跑过采集」的那天: 今天还没跑时
+                    # 直接给空快照没意义, 看昨天那轮更有用
+                    ran = [x["date"] for x in idx if x.get("runs")]
+                    date = ran[0] if ran else (idx[0]["date"] if idx else "")
+                snap = (store.ledger_snapshot(pid, date, only_new)
+                        if date else {"rows": [], "total": 0, "date": ""})
+                snap["dates"] = idx
+                snap["only_new"] = only_new
+                # 分类字典与台账口径保持一致
+                snap["dicts"] = {"services": store.SERVICE_LABELS,
+                                 "statuses": list(store.STATUSES)}
+                self._json(snap)
+
             # 台账导出 CSV
             elif self._pid("/export") is not None:
                 pid = self._pid("/export")
@@ -1713,6 +1739,31 @@ label{display:block;font-size:11.5px;color:var(--dim);margin-bottom:4px}
 .planbig div{text-align:left}
 .planbig b{display:block;font-size:19px;font-weight:500;color:#cfe3ff;line-height:1.3}
 .planbig span{font-size:11px;color:var(--dim)}
+table.tbl-daily{table-layout:fixed;width:100%}
+table.tbl-daily th:nth-child(1){width:11%}
+table.tbl-daily th:nth-child(2){width:28%}
+table.tbl-daily th:nth-child(3){width:19%}
+table.tbl-daily th:nth-child(4){width:19%}
+table.tbl-daily th:nth-child(5){width:12%}
+table.tbl-daily th:nth-child(6){width:11%}
+table.tbl-daily td{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+table.tbl-daily td.td-title{white-space:normal}
+.dayline{display:flex;gap:6px;overflow-x:auto;padding-bottom:4px}
+.daychip{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;gap:1px;
+  padding:6px 10px;border:1px solid var(--line);background:transparent;border-radius:8px;
+  cursor:pointer;line-height:1.25;min-width:56px}
+.daychip b{font-size:11.5px;color:var(--muted);font-weight:500}
+.daychip i{font-size:14px;font-style:normal;color:var(--text)}
+.daychip em{font-size:10px;font-style:normal;color:var(--green)}
+.daychip.on{border-color:var(--blue);background:#16263c}
+.daychip.on b,.daychip.on i{color:var(--blue)}
+.tag-new{display:inline-block;margin-left:6px;padding:0 5px;border-radius:4px;font-size:10px;
+  color:var(--green);border:1px solid var(--green);vertical-align:middle}
+.st{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px}
+.st.on{color:var(--green);border:1px solid var(--green)}
+.st.unv{color:var(--amber);border:1px solid var(--amber)}
+.st.off{color:var(--dim);border:1px solid var(--line)}
+.st-note{display:block;font-style:normal;font-size:10.5px;color:var(--dim);margin-top:2px}
 /* ---- 页内标签(手动查询 / 定时监测) ---- */
 .icptabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:16px}.icptabs button{background:none;border:none;border-bottom:2px solid transparent;color:var(--muted);
   padding:8px 14px;font-size:13px;cursor:pointer;border-radius:0}
@@ -1790,6 +1841,7 @@ label{display:block;font-size:11.5px;color:var(--dim);margin-bottom:4px}
 const S = { pid: +(localStorage.getItem('am_pid')||0), view: 'overview',
             q:'', source:'', status:'alive', atype:'', category:'',
             origin:'', ownership:'', projects: [], timer: null, dnsQ:'',
+            dailyDate:'', dailyNew:false, dailyAll:false,
             icp: { kind:'company', qtype:'web', id:'', rows:[], running:false, tab:'query',
                    sched: [], schedEdit:'' } };
 const OWN = {confirmed:'已确认', pending:'待确认', excluded:'已排除'};
@@ -1860,10 +1912,10 @@ function renderSide(){
 }
 /* ---------- 视图分类 ---------- */
 // 项目级视图:必须挂在某个项目下, 在顶部项目标签栏里切换
-const PROJECT_VIEWS = ['ledger','dns','tasks','seeds','icp'];
-const VIEW_LABEL = {ledger:'资产台账', dns:'解析记录', tasks:'收集任务', seeds:'基础资产', icp:'备案查询'};
-const VIEW_ICON  = {ledger:'◈', dns:'◎', tasks:'⟳', seeds:'◉', icp:'▣'};
-const PROJ_TABS  = [['ledger','资产台账'],['dns','解析记录'],['tasks','收集任务'],['seeds','基础资产'],['icp','备案查询']];
+const PROJECT_VIEWS = ['ledger','daily','dns','tasks','seeds','icp'];
+const VIEW_LABEL = {ledger:'资产台账', daily:'每日台账', dns:'解析记录', tasks:'收集任务', seeds:'基础资产', icp:'备案查询'};
+const VIEW_ICON  = {ledger:'◈', daily:'◷', dns:'◎', tasks:'⟳', seeds:'◉', icp:'▣'};
+const PROJ_TABS  = [['ledger','资产台账'],['daily','每日台账'],['dns','解析记录'],['tasks','收集任务'],['seeds','基础资产'],['icp','备案查询']];
 
 function selectProject(id){
   S.pid = id; localStorage.setItem('am_pid', id);
@@ -2156,6 +2208,98 @@ async function loadLedger(){
       <th>服务 / 资产分类</th><th>资产（含归属域名）</th><th>标题 / 地址</th><th>指纹</th>
       <th>IP:端口</th><th>服务 / 版本</th><th>状态</th><th>最近更新</th><th>操作</th>
     </tr></thead><tbody>${rows}</tbody></table></div></div>`;
+}
+
+/* ---------- 视图: 每日台账(按天看当天在册的资产) ---------- */
+async function loadDaily(){
+  if(!S.pid){ document.getElementById('content').innerHTML = '<div class="empty">请先在左侧选择一个项目</div>'; return; }
+  hidden(document.getElementById('filters'));
+  hidden(document.getElementById('chips'));
+  const q = new URLSearchParams();
+  if(S.dailyDate) q.set('date', S.dailyDate);
+  if(S.dailyNew) q.set('only_new','1');
+  const d = await api(`/api/daily/${S.pid}?` + q.toString());
+  S.dailyDate = d.date || '';
+  const dates = d.dates || [];
+  if(!dates.length){
+    document.getElementById('content').innerHTML = `<div class="panel"><div class="empty">
+      还没有台账数据。点右上「开始收集」跑一轮，之后每天都能在这里看当天快照。<br><br>
+      <button class="primary" onclick="openScanPlan()">开始收集</button></div></div>`;
+    return;
+  }
+  const cur = dates.find(x=>x.date===d.date) || dates[0] || {};
+  // 默认只列"有活动"的天(跑了采集 / 有新增 / 有消失)。没跑采集的那些天
+  // 快照跟昨天一模一样, 全列出来会把日期条撑得很长, 想看再点"全部"。
+  const active = dates.filter(x=>x.runs||x.new||x.gone);
+  let shown = S.dailyAll || !active.length ? dates : active;
+  if(!shown.find(x=>x.date===d.date)) shown = [cur].concat(shown);
+  const chips = shown.map(x=>{
+    const on = x.date===d.date;
+    const tip = `${x.date} · 在册 ${x.total} · 当天新增 ${x.new}`
+      + (x.gone?` · 此后消失 ${x.gone}`:'') + (x.runs?` · 跑了 ${x.runs} 轮`:' · 这天没采购集');
+    return `<button class="daychip ${on?'on':''}" title="${tip}"
+      onclick="S.dailyDate='${x.date}';loadDaily()">
+      <b>${x.date.slice(5)}</b><i>${x.total}</i>${x.new?`<em>+${x.new}</em>`:''}</button>`;
+  }).join('')
+  + (dates.length > active.length
+     ? `<button class="daychip" onclick="S.dailyAll=!S.dailyAll;loadDaily()"
+          title="没跑采集的天也要看"><b>${S.dailyAll?'收起':'全部'}</b><i>${dates.length}</i></button>`
+     : '');
+
+  const rows = (d.rows||[]).map(r=>{
+    const catCell = (r.category
+      ? `<span class="cat cat-${r.category}">${CAT[r.category]||r.category}</span>`
+      : `<span class="cat cat-other">未分类</span>`)
+      + `<span class="atype-tag ${r.atype==='端口'?'p':''}" title="资产分类">${r.atype==='端口' && /[a-zA-Z]/.test(r.asset||'') ? '域名端口' : (r.atype||'域名')}</span>`;
+    // 状态按「那天」算: 快照里出现的资产那天都是在的。之后没再出现
+    // 只作为附注, 不能写成"当天消失" —— 会把当天刚发现的资产标成消失。
+    let st = r.status==='unverified'
+      ? '<span class="st unv">待验证</span>'
+      : '<span class="st on">存活</span>';
+    if(r.day_gone) st += '<i class="st-note" title="这天之后没再扫到, 已标下线">此后未再现</i>';
+    const fresh = r.day_new ? '<span class="tag-new">当天新增</span>' : '';
+    return `<tr>
+    <td>${catCell}</td>
+    <td class="td-asset" title="${esc(r.asset)}">${esc(r.asset)}${fresh}${r.domain&&r.domain!==r.asset?`<i class="sub2" title="归属域名">归属 ${esc(r.domain)}</i>`:''}</td>
+    <td class="td-title">${esc(r.title||'-')}${r.url?`<i title="${esc(r.url)}">${esc(r.url)}</i>`:''}</td>
+    <td class="mono">${esc(r.ip||'-')}${r.port?':'+r.port:''}</td>
+    <td>${st}</td>
+    <td class="mono" title="首次发现 ${esc(r.first_seen||'-')}">${esc((r.first_seen||'').slice(0,10)||'-')}</td>
+  </tr>`;}).join('');
+
+  const body = rows || `<tr><td colspan="6" class="empty">
+    ${S.dailyNew?'这天没有新增资产':'这天没有在册资产'}。${cur.runs?'':'这天没有跑采集，快照沿用前一天。'}</td></tr>`;
+  const needScan = cur.runs ? '' :
+    `<span style="color:var(--amber)">这一天没跑采集</span> · `;
+  document.getElementById('content').innerHTML = `
+  <div class="panel" style="padding:14px 16px;margin-bottom:12px">
+    <div class="phead" style="margin-bottom:10px">
+      <span>每日台账 · <b class="mono">${esc(d.date)}</b>
+        <span style="color:var(--muted);font-weight:400;margin-left:8px">
+          当天在册 <b style="color:var(--text)">${cur.total||0}</b> 条 ·
+          当天新增 <b style="color:var(--green)">${cur.new||0}</b> 条${cur.gone?` · 此后消失 <b style="color:var(--muted)">${cur.gone}</b> 条`:''}</span></span>
+      <span style="display:flex;gap:8px;align-items:center">
+        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:5px;cursor:pointer">
+          <input type="checkbox" ${S.dailyNew?'checked':''}
+            onchange="S.dailyNew=this.checked;loadDaily()"> 只看当天新增</label>
+        <button onclick="S.dailyDate='';loadDaily()">回到最新</button>
+      </span>
+    </div>
+    <div class="dayline">${chips}</div>
+    <div class="hint" style="margin-top:10px">
+      ${needScan}统计口径：一天一条快照，展示的是<b>那天还有效</b>的资产（
+      首次发现 ≤ 当天，且当天没下线），不是那天扫出来的条数。点日期切换，绿字 +N 是当天新冒出来的。
+    </div>
+  </div>
+  <div class="panel">
+    <div class="phead"><span>${esc(d.date)} 台账快照 · ${d.total||0} 条${d.total>(d.rows||[]).length?`（显示前 ${(d.rows||[]).length} 条）`:''}</span>
+      <span style="font-size:12px;color:var(--muted)">${S.dailyNew?'仅当天新增':'全部当天在册'}</span></div>
+    <div style="max-height:calc(100vh - 400px);overflow:auto">
+    <table class="tbl-daily"><thead><tr>
+      <th>服务 / 资产分类</th><th>资产（含归属域名）</th><th>标题 / 地址</th>
+      <th>IP:端口</th><th>当天状态</th><th>首次发现</th>
+    </tr></thead><tbody>${body}</tbody></table></div>
+  </div>`;
 }
 
 /* ---------- 视图: 基础资产(种子池) ---------- */
@@ -2791,6 +2935,7 @@ async function refresh(){
   else if(S.view==='seeds') loadSeeds();
   else if(S.view==='dns') loadDns();
   else if(S.view==='ledger') loadLedger();
+  else if(S.view==='daily') loadDaily();
   else if(S.view==='tasks') viewTasks();
   else viewSettings();
 }
@@ -2812,12 +2957,13 @@ function openHelp(){
       <div class="harrow">→</div>
       <div class="hstep"><b>② 开始收集</b><span>收集任务</span><i>先看预检，再跑</i></div>
       <div class="harrow">→</div>
-      <div class="hstep"><b>③ 看结果</b><span>资产台账 / 解析记录</span><i>跨轮累计 + 增减</i></div>
+      <div class="hstep"><b>③ 看结果</b><span>资产台账 / 每日台账</span><i>跨轮累计 + 按天回看</i></div>
     </div>
-    <h3 class="htitle">四个概念，别混</h3>
+    <h3 class="htitle">五个概念，别混</h3>
     ${box('基础资产（种子池）', '你要查的<b>清单</b>，不是资产。', '来自 ICP 备案、FOFA、手工粘贴。只是分析起点，本身不计入资产数。')}
     ${box('收集任务', '每点一次「开始收集」= 一条任务记录。', '记录这轮跑了多久、扫到多少、和上一轮比增删了什么。删任务不会删资产。')}
     ${box('资产台账', '<b>探测结果</b>，跨轮累计。', '本地端口/Web 探测确认过的才算「存活」；FOFA、备案带回来没探活的记「待验证」；曾经有现在没了标「下线」。')}
+    ${box('每日台账', '一天一条快照，看的是<b>那天还活着</b>的资产。', '不是那天扫出来的条数。日期条上 +N 是当天新增，「此后消失」是这天之后没再扫到。日更项目直接当日报用。')}
     ${box('解析记录', '域名的 DNS 记录（A / CNAME / MX…），和上一轮比增减。', '它证明域名指向哪，不是资产清单；一台 IP 上可能挂很多域名。')}
     <h3 class="htitle">几条规则</h3>
     <div class="hint" style="line-height:2">
@@ -3335,6 +3481,7 @@ function render(){
   else if(S.view==='seeds') loadSeeds();
   else if(S.view==='dns') loadDns();
   else if(S.view==='ledger') loadLedger();
+  else if(S.view==='daily') loadDaily();
   else if(S.view==='tasks') viewTasks();
   else if(S.view==='icp') viewIcp();
   else viewSettings();
@@ -3343,7 +3490,7 @@ function render(){
 }
 function router(){
   const v = (location.hash||'#overview').replace('#','');
-  S.view = ['overview','seeds','ledger','dns','tasks','icp','settings'].includes(v) ? v : 'overview';
+  S.view = ['overview','seeds','ledger','daily','dns','tasks','icp','settings'].includes(v) ? v : 'overview';
   render();
 }
 document.querySelectorAll('#nav a').forEach(a=>a.onclick=()=>{ location.hash = a.dataset.view; });

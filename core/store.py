@@ -786,6 +786,102 @@ def ledger_stats(project_id: int) -> dict:
         }
 
 
+def ledger_daily_index(project_id: int, days: int = 120) -> list[dict]:
+    """按天列出「台账快照」, 新的在前.
+
+    日报口径(容易混, 先说清):
+      total  当天**在册**的资产数 —— 那天还有效的, 不是那天扫出来的条数
+      new    当天首次发现的(first_seen 落在当天)
+      gone   当天最后一次出现的(之后被标下线), 按 last_seen 落在当天算
+      runs   当天跑了几轮扫描
+
+    在册判定: first_seen <= 当天 AND (未下线 OR last_seen >= 当天)。
+    这样 11-19 发现、12-07 还在的资产, 中间每一天的快照都会算它,
+    才是「每天的台账」该有的样子; 只按 last_seen==当天 算会把当天
+    没被扫到的老资产漏掉, 快照就残缺了。
+    """
+    from datetime import date, timedelta
+
+    with get_conn() as conn:
+        led = conn.execute(
+            "SELECT first_seen, last_seen, status, offline_at FROM ledger"
+            " WHERE project_id=?", (project_id,)).fetchall()
+        runs = conn.execute(
+            "SELECT started_at FROM scan_runs WHERE project_id=?"
+            " AND COALESCE(started_at,'')!=''", (project_id,)).fetchall()
+
+    def d10(s):
+        return (s or "")[:10]
+
+    run_days: dict[str, int] = {}
+    for r in runs:
+        d = d10(r["started_at"])
+        if d:
+            run_days[d] = run_days.get(d, 0) + 1
+    marks = set(run_days) | {d10(x["first_seen"]) for x in led if d10(x["first_seen"])}
+    if not marks:
+        return []
+    last = date.fromisoformat(max(marks))
+    first = date.fromisoformat(min(marks))
+    floor = last - timedelta(days=max(1, days) - 1)
+    if first < floor:
+        first = floor
+    out: list[dict] = []
+    cur = last
+    while cur >= first:
+        one = cur.isoformat()
+        total = new = gone = 0
+        for x in led:
+            f, l = d10(x["first_seen"]), d10(x["last_seen"])
+            if f == one:
+                new += 1
+            offline = (x["status"] == "offline")
+            if f and f <= one and (not offline or (l and l >= one)):
+                total += 1
+            if offline and (d10(x["offline_at"]) == one or
+                            (not d10(x["offline_at"]) and l == one)):
+                gone += 1
+        out.append({"date": one, "total": total, "new": new,
+                    "gone": gone, "runs": run_days.get(one, 0)})
+        cur -= timedelta(days=1)
+    return out
+
+
+def ledger_snapshot(project_id: int, date: str, only_new: bool = False,
+                    limit: int = 3000) -> dict:
+    """某一天的台账快照(那天在册的资产). only_new=True 时只看当天新增."""
+    where = ["project_id=?"]
+    args: list = [project_id]
+    where.append("substr(first_seen,1,10)<=?")
+    args.append(date)
+    if only_new:
+        where.append("substr(first_seen,1,10)=?")
+        args.append(date)
+    else:
+        where.append("(status!='offline' OR substr(last_seen,1,10)>=?)")
+        args.append(date)
+    where.append("(ownership IS NULL OR ownership!='excluded')")
+    cond = " AND ".join(where)
+    with get_conn() as conn:
+        total = conn.execute(f"SELECT COUNT(*) c FROM ledger WHERE {cond}",
+                             args).fetchone()["c"]
+        rows = conn.execute(
+            f"""SELECT * FROM ledger WHERE {cond}
+                ORDER BY (substr(first_seen,1,10)=?) DESC,
+                         status='alive' DESC, category, asset LIMIT ?""",
+            args + [date, limit]).fetchall()
+    out = []
+    for r in rows:
+        e = dict(r)
+        f, l = (e.get("first_seen") or "")[:10], (e.get("last_seen") or "")[:10]
+        e["day_new"] = (f == date)
+        # 当天视角: 那天还在(未下线或最后出现>=当天) -> 当天有效
+        e["day_alive"] = (e.get("status") != "offline") or (bool(l) and l >= date)
+        e["day_gone"] = (e.get("status") == "offline") and (l == date)
+        out.append(e)
+    return {"rows": out, "total": total, "date": date}
+
+
 def ledger_sources(project_id: int) -> list[str]:
     with get_conn() as conn:
         rows = conn.execute(
@@ -1005,7 +1101,7 @@ def add_seeds(project_id: int, items: list[dict]) -> int:
             """INSERT INTO seeds(project_id, asset, atype, source, title, first_seen)
                VALUES(:project_id, :asset, :atype, :source, :title, :now)
                ON CONFLICT(project_id, asset) DO UPDATE SET
-                 source=excluded.source, title=excluded.title""", rows)
+                 title=excluded.title""", rows)
         after = conn.execute(
             "SELECT COUNT(*) c FROM seeds WHERE project_id=?", (project_id,)).fetchone()["c"]
     log.info("种子池新增 %d 条 (累计 %d)", after - before, after)

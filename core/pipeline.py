@@ -280,9 +280,11 @@ def _build_ledger_entries(assets: list[dict], domains: list[str]) -> list[dict]:
             # 域名探测出来的端口: 唯一键用「域名:端口」。
             # 同一台服务器上并存的多个域名各有自己的一行, 不会互相覆盖;
             # ip 只作为"解析到哪台机器"的附注, 不再是资产主体。
-            key = "%s:%s" % (a["domain"], port)
+            # FOFA 的 domain 字段可能是 "a.com,b.com", 取第一个当主体。
+            d0 = str(a["domain"]).split(",")[0].strip()
+            key = "%s:%s" % (d0, port)
             put(key, {**common, "atype": "端口", "asset": key,
-                      "domain": attribute(a["domain"]), "ip": ip,
+                      "domain": attribute(d0), "ip": ip,
                       "port": port, "_via_domain": True})
         elif port and ip:
             key = "%s:%s" % (ip, port)
@@ -300,6 +302,61 @@ def _build_ledger_entries(assets: list[dict], domains: list[str]) -> list[dict]:
         # 注意 *_unknown(归属待确认的C段) 不在集合里, 一律按未验证处理
         e["verified"] = 1 if e.get("source") in VERIFIED_SOURCES else 0
     return list(merged.values())
+
+
+def _is_ip_literal(s: str) -> bool:
+    import ipaddress
+    try:
+        ipaddress.ip_address((s or "").strip())
+        return True
+    except ValueError:
+        return False
+
+
+def _host_domain(host: str) -> str:
+    """从 FOFA 的 host 里剥出机名: https://a.b.com:443 -> a.b.com.
+
+    host 是 IP 或裸 IPv6 时返回空串(那不是域名)。
+    """
+    h = str(host or "").strip().lower()
+    if not h:
+        return ""
+    h = h.split("://", 1)[-1].split("/", 1)[0].split("?", 1)[0].strip()
+    if h.startswith("["):                 # [2001:db8::1]:443
+        return ""
+    if h.count(":") == 1:                 # a.b.com:443
+        h = h.split(":", 1)[0]
+    elif ":" in h:                        # 裸 IPv6
+        return ""
+    h = h.strip(".")
+    if not h or "." not in h or _is_ip_literal(h):
+        return ""
+    return h
+
+
+def _row_domains(r: dict) -> list[str]:
+    """取一条 FOFA 记录里的**具体域名**, host 优先、domain 字段兜底。
+
+    FOFA 的 domain 字段只给 eTLD+1(example.cn), 真正在跑的站点在 host 里
+    (portal.example.cn / he.yunws.example.cn)。只读 domain 会把粒度压成根域:
+    具体子域全丢, 而且根域会顺着种子池进下一轮, 让子域爆破跑去扫
+    整个集团大域(domain="example.cn" 直接 10000 条截断)。
+
+    host 拿到域名时**不再并 domain 字段的根域** —— 否则等于又把根域塞回去。
+    只有 host 是 IP(纯 IP 访问的站点)时才退回去看 domain 字段。
+    """
+    out: list[str] = []
+    for one in str(_host_domain(r.get("host")) or "").split(","):
+        one = one.strip().strip(".")
+        if one and one not in out:
+            out.append(one)
+    if out:
+        return out
+    for d in str(r.get("domain") or "").split(","):
+        d = d.strip().lower().strip(".")
+        if d and "." in d and not _is_ip_literal(d) and d not in out:
+            out.append(d)
+    return out
 
 
 def _drop_full_open(items: list[dict], n_ports: int) -> tuple[list[dict], set]:
@@ -382,6 +439,7 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
         seed_rows = []          # 老库还没建 seeds 表时不影响主流程
     if seed_rows:
         seed_roots: list[str] = []
+        ip_dom_roots: list[str] = []    # fofa_ip: IP 反查回来的域名
         n_seed_ip = 0
         n_v6 = 0
         n_nondomain = 0
@@ -404,11 +462,30 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
                 n_nondomain += 1
             else:
                 rd = tgt.root_domain(a) or a
-                if rd not in domains and rd not in seed_roots:
+                if sd.get("source") == "fofa_ip":
+                    # IP 反查得到的域名: 入基础资产没问题, 但是否拿来深挖
+                    # 子域要看它跟已知客户域有没有归属关系 —— 电信的 IP 上
+                    # 常挂着 example.cn 这类集团大域, 直接爆破会把整个集团域名
+                    # 拉进本项目, 几千条结果全是别人的站
+                    if rd not in ip_dom_roots:
+                        ip_dom_roots.append(rd)
+                elif rd not in domains and rd not in seed_roots:
                     seed_roots.append(rd)
         for rd in seed_roots:
             if rd not in domains:
                 domains.append(rd)
+        n_ipdom_deep = 0
+        for rd in ip_dom_roots:
+            if rd in domains:
+                continue
+            if _is_owned_domain(rd, domains):
+                domains.append(rd)      # 落在客户域内 -> 可以继续挖
+                n_ipdom_deep += 1
+        if ip_dom_roots:
+            log.info("[种子] IP 反查域名 %d 个: %d 个落在已知客户域内(继续挖子域), "
+                     "%d 个只入库不深挖: %s", len(ip_dom_roots), n_ipdom_deep,
+                     len(ip_dom_roots) - n_ipdom_deep,
+                     ", ".join(rd for rd in ip_dom_roots if rd not in domains)[:200])
         log.info("[种子] 从种子池读取 %d 条基础资产: %d 个主域名, %d 个 IPv4(扫端口), %d 个 IPv6(保留不分析), %d 条非域名(APP/小程序, 跳过)",
                  len(seed_rows), len(seed_roots), n_seed_ip, n_v6, n_nondomain)
 
@@ -450,13 +527,30 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
             ctl.checkpoint()
 
     def add_fofa(rows: list[dict], source: str, default_domain: str = "",
-                 icp_no: str = ""):
+                 icp_no: str = "", seed_ip: bool = True,
+                 trust_domain: bool = False, drop_ip_only: bool = False):
         """把 FOFA 结果并入本轮资产 + 种子池.
 
         **无论哪个阶段, 域名都必须过归属校验**: FOFA 一条记录的 domain
         字段是"该 IP 上挂的所有域名", 共享 IP 会带回别人的域名和上级父域
         (example.gov.cn / jeffcasper.com 就是这么漏进来的)。不可信的域名
         一律剔除, 该记录若只剩 IP 就只留 IP 当线索, 绝不进种子池当锚点。
+
+        seed_ip=False: 记录里的 IP 只当本轮线索, **不写进基础资产**。
+        用在 FOFA 的 domain= 查询 —— 这条路本来就是按域名查回来的, 结果里
+        的 IP 就是域名解析到的机器, 放进基础资产等于绕一圈"用域名反推 IP"
+        去扫, 扫到的多是 CDN / 防火墙代理节点(203.32.204.144、58.212.123.41
+        这类全端口回包的假资产就是这么进来的)。基础资产只认备案里写明的 IP
+        和手工填的 IP。
+
+        trust_domain=True: 不做过户校验, 域名全部采信。用在 ip= 反查 ——
+        那条路是先有 IP、再问"这台机器上挂了哪些站", 没有 CDN 解析干扰,
+        域名可信度高于域名反查 IP。
+
+        drop_ip_only=True: 没有域名的记录整条丢掉, 连台账都不进。和
+        seed_ip=False 一起用在 domain= 查询 —— 那条路唯一目的是"找子域名",
+        回来的 IP 只是域名解析到的机器(常常是 CDN 边缘节点), 留在台账里
+        会让人以为那是客户资产。
         """
         seed_items = []
         n_rejected = 0
@@ -464,16 +558,26 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
             # 归属未确认的(C 段场景)单独标记, 不参与端口扫描
             owned = r.get("_owned", True)
             title = r.get("title") or ""
-            dom_list = [d.strip() for d in str(r.get("domain") or "").split(",")
-                        if d.strip()]
+            # 域名取 host 里的具体站点(portal.example.cn), 不能只读 domain
+            # 字段(那只有根域 example.cn), 否则子域信息全丢、还会把根域带进种子池
+            dom_list = _row_domains(r)
             if dom_list:
-                trusted = [d for d in dom_list
-                           if _domain_trusted(d, domains, r.get("icp") or "",
-                                              icp_no)]
-                n_rejected += len(dom_list) - len(trusted)
-                dom_list = trusted
-                if not dom_list:
-                    owned = False       # 域名一个都不可信, 只保留 IP 作为线索
+                if trust_domain:
+                    # IP -> 域名: 结果是"这台机器上抓到的站点", 不受 CDN
+                    # 解析干扰, 直接采信; 只把 CN/公共后缀这类明显噪音滤掉
+                    dom_list = [d for d in dom_list if "." in d]
+                else:
+                    trusted = [d for d in dom_list
+                               if _domain_trusted(d, domains, r.get("icp") or "",
+                                                  icp_no)]
+                    n_rejected += len(dom_list) - len(trusted)
+                    dom_list = trusted
+                    if not dom_list:
+                        owned = False   # 域名一个都不可信, 只保留 IP 作为线索
+            if drop_ip_only and not dom_list:
+                # domain= 查询回来的纯 IP 记录: 这条 IP 只是域名解析到的
+                # 机器, 既不是基础资产, 也不该进台账(这条路只负责找域名)
+                continue
             if not owned and title[:8] != "[归属待确认]":
                 title = ("[归属待确认] " + title).strip()
             # FOFA 查回的域名/IP 作为基础资产入种子池(归属未确认的不入,
@@ -482,7 +586,7 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
                 for d in dom_list:
                     seed_items.append({"asset": d, "atype": "域名",
                                        "source": source, "title": title})
-            if r.get("ip"):
+            if seed_ip and r.get("ip"):
                 seed_items.append({"asset": str(r["ip"]).strip(), "atype": "ip",
                                    "source": source, "title": title})
             all_assets.append({
@@ -493,6 +597,8 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
                 "title": title, "server": r.get("server") or "",
                 "origin": r.get("_origin") or "",
                 "ownership": r.get("_ownership") or "",
+                # 域名维度的记录: 台账唯一键用「域名:端口」, 不用 IP:端口
+                "_via_domain": bool(drop_ip_only),
             })
         if n_rejected:
             log.info("[归属] %d 个域名无法确认属于客户(共享IP/上级父域), "
@@ -550,8 +656,10 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
         if can_fofa():
             log.info("[FOFA] 查询 %d 个主域名 (合并为 1 次请求)", len(domains))
             try:
+                # 这条路只干一件事: 找子域名。回来的 IP 是域名解析到的机器
+                # (多半是 CDN 边缘节点), 不进基础资产、也不进台账。
                 add_fofa(fofa.query_multi_domains(domains, email, key),
-                         "fofa_domain")
+                         "fofa_domain", seed_ip=False, drop_ip_only=True)
             except RuntimeError as e:
                 log.warning("    %s", e)
 
@@ -576,6 +684,53 @@ def _pipeline(pid: int, run_id: str, p: dict, ctl=None,
                          len(roots), ", ".join(sorted(roots)))
     else:
         log.info("[FOFA] 跳过(未开启或无主域名)")
+
+    ck()
+    # ---------- 阶段 2.5: IP 反查域名 (FOFA ip= 语法) ----------
+    # 和上一阶段方向相反: 这里输入的是备案/手填的 IP, 问的是"这台机器上
+    # 挂了哪些站点"。域名反解 IP 会被 CDN 带偏(解析到边缘节点), IP 反查
+    # 域名不受这个影响, 所以这条路的域名直接采信, 并回填成主域, 交给
+    # 紧随其后的子域阶段继续往下挖。
+    if st["fofa"] and explicit_ips:
+        if can_fofa():
+            ips4 = [x for x in explicit_ips if tgt.is_ip(x)]
+            if ips4:
+                log.info("[FOFA] ip= 语法反查 %d 个 IP 上挂的域名...", len(ips4))
+                try:
+                    add_fofa(fofa.query_multi_ips(ips4, email, key),
+                             "fofa_ip", trust_domain=True)
+                except RuntimeError as e:
+                    log.warning("    %s", e)
+                roots: list[str] = []
+                n_keep_only = 0
+                for a in all_assets:
+                    if not str(a.get("source", "")).startswith("fofa_ip"):
+                        continue
+                    rd = tgt.root_domain(a.get("domain") or "")
+                    if not rd or rd in domains or rd in roots:
+                        continue
+                    # 只对落在已知客户域内的域名继续挖子域。IP 反查出来的
+                    # 域名本身可信(确实挂在这台机器上), 但 example.cn 这种集团
+                    # 大域深挖下去上万条结果, 跟本项目没关系 —— 这类只进
+                    # 种子池和台账展示, 不当爆破目标。
+                    if not _is_owned_domain(rd, domains):
+                        n_keep_only += 1
+                        continue
+                    roots.append(rd)
+                if n_keep_only:
+                    log.info("[FOFA] IP 反查出 %d 个域名与客户域无归属关系, "
+                             "只入库不深挖", n_keep_only)
+                # 一台机器上挂几百个虚拟主机是常事, 全拿去 deep 爆破会跑不完
+                if len(roots) > 50:
+                    log.warning("[FOFA] IP 反查出 %d 个域名, 只取前 50 个做子域"
+                                "分析(其余仍进种子池和台账)", len(roots))
+                    roots = roots[:50]
+                if roots:
+                    domains.extend(sorted(roots))
+                    log.info("[FOFA] IP 反查回填 %d 个域名供子域阶段: %s",
+                             len(roots), ", ".join(sorted(roots)))
+    elif st["fofa"]:
+        log.info("[FOFA] IP 反查跳过(没有 IP 目标)")
 
     ck()
     # ---------- 阶段 3: 子域名收集 ----------

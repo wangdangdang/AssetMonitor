@@ -222,6 +222,41 @@ def query_multi_domains(domains, email: str, key: str,
     return rows
 
 
+def query_multi_ips(ips, email: str, key: str,
+                    size: int = 10000, batch: int = 20) -> list[dict]:
+    """按 IP 查这台机器上挂的域名, 用的是 ip= 语法(不是 domain=).
+
+    方向与 query_multi_domains 正好相反:
+      - domain="x"  : 已知域名, 问"它有哪些子域名/资产"
+      - ip="x"      : 已知 IP(备案里登记的), 问"这台机器上跑了哪些站点"
+
+    为什么 IP 反查域名更可信: 域名 → IP 会被 CDN 带偏(解析到边缘节点,
+    那台机器上一堆别人的站); IP → 域名问的是"此刻落在这个 IP 上、
+    FOFA 抓到的站点", 不受 CDN 解析影响。
+
+    batch: 每次请求合并多少个 IP。FOFA 的 qbase64 走 URL, 太长会被拒,
+    默认 20 个一批, 6~20 个 IP 时只消耗 1 次配额。
+    """
+    xs: list[str] = []
+    for x in ips or []:
+        x = (x or "").strip()
+        if x and x not in xs:
+            xs.append(x)
+    if not xs:
+        return []
+    out: list[dict] = []
+    for i in range(0, len(xs), batch):
+        chunk = xs[i:i + batch]
+        if len(chunk) == 1:
+            q = 'ip="%s"' % chunk[0]
+        else:
+            q = " || ".join('ip="%s"' % x for x in chunk)
+            log.info("IP 反查域名 %d 个 IP(合并为 1 次请求): %s",
+                     len(chunk), ", ".join(chunk))
+        out.extend(fofa_query(q, email, key, fields=CIDR_FIELDS, size=size))
+    return out
+
+
 def query_multi_cidrs(cidrs, email: str, key: str,
                       size: int = 10000) -> list[dict]:
     """一次查多个 C 段 (OR 拼接), 并带回 IP 归属信息.
